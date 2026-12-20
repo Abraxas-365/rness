@@ -2973,6 +2973,7 @@ dependencies = [
  "rness-engine",
  "rness-kernel",
  "rness-lua",
+ "rness-mcp",
  "rness-protocol",
  "rness-providers",
  "rness-server",
@@ -3036,9 +3037,11 @@ name = "rness-lua"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "libc",
  "mlua",
  "notify",
+ "open",
  "regex",
  "reqwest",
  "rness-engine",
@@ -3065,16 +3068,34 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "bytes",
  "futures-util",
  "reqwest",
  "rness-engine",
+ "rness-oauth",
  "rness-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "rness-oauth"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "rand 0.8.8",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
  "tracing",
 ]
 
@@ -3107,6 +3128,7 @@ dependencies = [
  "reqwest",
  "rness-engine",
  "rness-kernel",
+ "rness-oauth",
  "rness-protocol",
  "serde",
  "serde_json",

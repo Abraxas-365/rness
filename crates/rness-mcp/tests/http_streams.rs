@@ -160,6 +160,7 @@ async fn fixture(
             retry_delay_ms: 5,
             idle_timeout_ms: 5000,
         },
+        auth: no_oauth(),
     })
     .await
     .unwrap();
@@ -288,5 +289,13 @@ async fn disabled_resume_or_missing_cursor_never_replays_post() {
         assert!(state.gets.lock().unwrap().is_empty());
         conn.disconnect(&Default::default()).await;
         server.abort();
+    }
+}
+
+/// Existing transport tests never touch the user's MCP credentials file.
+fn no_oauth() -> rness_mcp::auth::AuthConfig {
+    rness_mcp::auth::AuthConfig {
+        mode: rness_mcp::auth::AuthMode::None,
+        store: None,
     }
 }

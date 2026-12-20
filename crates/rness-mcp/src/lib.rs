@@ -10,6 +10,7 @@
 //! bridged. Nothing connects unless the host composes it — no config
 //! magic, no auto-discovery.
 
+pub mod auth;
 pub mod http;
 pub mod reconnect;
 
@@ -46,6 +47,17 @@ pub enum McpError {
     Closed { server: String },
     #[error("mcp '{server}': HTTP session expired (server answered 404)")]
     SessionExpired { server: String },
+    /// The server wants OAuth and there is no usable token. Never resolved
+    /// by opening a browser on its own: the user logs in explicitly.
+    #[error(
+        "mcp '{server}' needs authorization ({reason}): {}",
+        auth::login_hint(server, url)
+    )]
+    AuthRequired {
+        server: String,
+        url: String,
+        reason: String,
+    },
 }
 
 /// How to reach one MCP server: a child process speaking stdio.

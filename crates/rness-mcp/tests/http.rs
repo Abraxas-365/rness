@@ -58,6 +58,7 @@ async fn authenticated_json_and_sse_roundtrip() {
         headers: vec![("Authorization".into(), "Bearer test-secret".into())],
         timeout: Duration::from_secs(2),
         sse: Default::default(),
+        auth: no_oauth(),
     })
     .await
     .unwrap();
@@ -158,6 +159,7 @@ async fn expired_session_reinitializes_and_retries_once() {
         headers: vec![],
         timeout: Duration::from_secs(2),
         sse: Default::default(),
+        auth: no_oauth(),
     })
     .await
     .unwrap();
@@ -212,9 +214,18 @@ async fn remote_plaintext_and_reserved_headers_are_rejected() {
             url: url.into(),
             headers,
             timeout: Duration::from_millis(10),
-            sse: Default::default()
+            sse: Default::default(),
+            auth: no_oauth(),
         })
         .await
         .is_err());
+    }
+}
+
+/// Existing transport tests never touch the user's MCP credentials file.
+fn no_oauth() -> rness_mcp::auth::AuthConfig {
+    rness_mcp::auth::AuthConfig {
+        mode: rness_mcp::auth::AuthMode::None,
+        store: None,
     }
 }

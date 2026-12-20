@@ -116,6 +116,9 @@ pub(crate) fn parse(
                     headers,
                     timeout,
                     sse: SsePolicy::default(),
+                    // Stored `rness mcp login` tokens are used; a client-sent
+                    // Authorization header disables OAuth.
+                    auth: Default::default(),
                 })
             }
             Some(other) => {

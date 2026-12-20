@@ -83,6 +83,10 @@ rness.plugins.setup({
   -- step (delivery = "steer"): rness.schedule = { delivery = "steer" }.
   -- { name = "schedule", file = "plugins/schedule.lua" },
   { name = "commands", file = "plugins/commands.lua" },
+  -- /mcp (list, login, logout, reconnect) and sign-in notices for remote MCP
+  -- servers that use OAuth. rness.mcp_ui = { model = false } stops the
+  -- one-time note telling the model a server needs a sign-in.
+  { name = "mcp", file = "plugins/mcp.lua" },
   -- /title plus automatic titles (pure Lua): a fallback at once, then a model
   -- title from the first prompt. auto = "all" retitles on every prompt,
   -- "off" disables it; set profile (and system for a custom prompt) to keep

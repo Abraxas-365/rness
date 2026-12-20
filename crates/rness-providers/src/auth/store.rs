@@ -94,45 +94,25 @@ impl FileData {
 }
 
 /// Guard for the store's sidecar lock (`<file>.lock`); unlocks on drop.
-/// `file` is `None` where the filesystem has no locking. Hold it across a
-/// token refresh with [`CredentialStore::lock_for_refresh`] and save with
-/// [`CredentialStore::save_tokens_locked`] (never a locking method).
-pub struct StoreLock {
-    file: Option<std::fs::File>,
-}
-
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        if let Some(file) = &self.file {
-            let _ = file.unlock();
-        }
-    }
-}
-
-/// `rename` over an existing file. Windows can refuse while another
-/// process has the target open without delete sharing: retry briefly.
-fn rename_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    for attempt in 1..=5u64 {
-        match std::fs::rename(from, to) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
-            }
-            other => return other,
-        }
-    }
-    std::fs::rename(from, to)
-}
+/// Hold it across a token refresh with [`CredentialStore::lock_for_refresh`]
+/// and save with [`CredentialStore::save_tokens_locked`] (never a locking
+/// method).
+pub type StoreLock = rness_oauth::file::FileLock;
 
 /// File-backed credential store.
 #[derive(Clone)]
 pub struct CredentialStore {
     path: PathBuf,
+    file: rness_oauth::file::SecretFile,
 }
 
 impl CredentialStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        let path = path.into();
+        Self {
+            file: rness_oauth::file::SecretFile::new(path.clone()),
+            path,
+        }
     }
 
     /// Default location: `$RNESS_HOME/credentials.json` or
@@ -155,10 +135,8 @@ impl CredentialStore {
     /// Lock-free read. Writes replace the file by atomic rename, so a
     /// reader sees either the old or the new complete file.
     fn read(&self) -> Result<FileData, TokensError> {
-        let raw = match std::fs::read(&self.path) {
-            Ok(r) => r,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FileData::default()),
-            Err(e) => return Err(TokensError::Io(e)),
+        let Some(raw) = self.file.read()? else {
+            return Ok(FileData::default());
         };
         // A zero-length file (torn by an older binary) is corrupt too.
         let mut data: FileData =
@@ -170,54 +148,16 @@ impl CredentialStore {
         Ok(data)
     }
 
-    /// The sidecar lock file. Never renamed or deleted: the data file is
-    /// replaced by rename, so a lock on it would not exclude anything.
+    /// The sidecar lock file. Never renamed or deleted.
+    #[cfg(test)]
     fn lock_path(&self) -> PathBuf {
-        let mut name = self
-            .path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_else(|| "credentials.json".into());
-        name.push(".lock");
-        self.path.with_file_name(name)
-    }
-
-    fn open_lock_file(&self) -> Result<std::fs::File, TokensError> {
-        let path = self.lock_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        Ok(options.open(&path)?)
-    }
-
-    /// Network filesystems without flock: still atomic, not exclusive.
-    fn unlocked_fallback(&self) -> StoreLock {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            tracing::warn!(
-                path = %self.lock_path().display(),
-                "file locking unsupported; credential saves are atomic but not exclusive"
-            )
-        });
-        StoreLock { file: None }
+        self.file.lock_path()
     }
 
     /// Exclusive cross-process lock on the store (blocking). Held only
     /// around read-modify-write; released on drop.
     fn lock_exclusive(&self) -> Result<StoreLock, TokensError> {
-        let file = self.open_lock_file()?;
-        match file.lock() {
-            Ok(()) => Ok(StoreLock { file: Some(file) }),
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(self.unlocked_fallback()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(self.file.lock_exclusive()?)
     }
 
     /// The same exclusive lock for holding across an OAuth refresh (one
@@ -228,32 +168,7 @@ impl CredentialStore {
         &self,
         wait: std::time::Duration,
     ) -> Result<StoreLock, TokensError> {
-        let file = self.open_lock_file()?;
-        let deadline = std::time::Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(StoreLock { file: Some(file) }),
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(e))
-                    if e.kind() == std::io::ErrorKind::Unsupported =>
-                {
-                    return Ok(self.unlocked_fallback())
-                }
-                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!(
-                        "timed out after {}s waiting for {} (another rness process is refreshing a token)",
-                        wait.as_secs(),
-                        self.lock_path().display()
-                    ),
-                )
-                .into());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        Ok(self.file.lock_for_refresh(wait).await?)
     }
 
     /// Read-modify-write under the store lock. A torn or empty file is
@@ -282,7 +197,7 @@ impl CredentialStore {
                     serde_json::error::Category::Syntax | serde_json::error::Category::Eof
                 ) =>
             {
-                let backup = self.quarantine_corrupt()?;
+                let backup = self.file.quarantine()?;
                 tracing::warn!(
                     path = %self.path.display(),
                     backup = %backup.display(),
@@ -297,107 +212,11 @@ impl CredentialStore {
         Ok(out)
     }
 
-    /// Copy the corrupt file to `<file>.corrupt-<unix-ts>` (0600).
-    fn quarantine_corrupt(&self) -> Result<PathBuf, TokensError> {
-        use std::io::Write as _;
-        let raw = std::fs::read(&self.path)?;
-        let target = self.resolved();
-        let ts = jiff::Timestamp::now().as_second();
-        for n in 0u32.. {
-            let mut name = target.file_name().unwrap_or_default().to_os_string();
-            name.push(format!(".corrupt-{ts}"));
-            if n > 0 {
-                name.push(format!("-{n}"));
-            }
-            let backup = target.with_file_name(name);
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&backup) {
-                Ok(mut f) => {
-                    f.write_all(&raw)?;
-                    f.sync_all()?;
-                    return Ok(backup);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        unreachable!("unbounded backup name search")
-    }
-
-    /// The file a write must replace: a symlinked `credentials.json`
-    /// (dotfile managers) keeps its link; the target is rewritten.
-    fn resolved(&self) -> PathBuf {
-        if let Ok(path) = std::fs::canonicalize(&self.path) {
-            return path;
-        }
-        match std::fs::read_link(&self.path) {
-            // Dangling link: write where it points.
-            Ok(link) => match self.path.parent() {
-                Some(parent) => parent.join(link),
-                None => link,
-            },
-            Err(_) => self.path.clone(),
-        }
-    }
-
-    /// Write a temp file next to the target (0600 from creation), fsync,
-    /// rename over the target, fsync the directory. Never truncates in
-    /// place. The temp file is removed on any failure.
+    /// Serialize and replace the file atomically (see
+    /// [`rness_oauth::file::SecretFile::write_atomic`]).
     fn write_atomic(&self, data: &FileData) -> Result<(), TokensError> {
-        use std::io::Write as _;
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let raw = serde_json::to_vec_pretty(data)?;
-        let target = self.resolved();
-        let dir = match target.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        std::fs::create_dir_all(&dir)?;
-        let mut name = target.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(
-            ".tmp.{}.{}",
-            std::process::id(),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let tmp = dir.join(name);
-        let result = (|| -> Result<(), TokensError> {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut f = options.open(&tmp)?;
-            // Keep a mode the user chose (e.g. 0640); default 0600.
-            #[cfg(unix)]
-            if let Ok(meta) = std::fs::metadata(&target) {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = meta.permissions().mode() & 0o7777;
-                if mode != 0o600 {
-                    f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-                }
-            }
-            f.write_all(&raw)?;
-            f.sync_all()?;
-            drop(f);
-            rename_replace(&tmp, &target)?;
-            #[cfg(unix)]
-            if let Ok(d) = std::fs::File::open(&dir) {
-                let _ = d.sync_all();
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        Ok(self.file.write_atomic(&raw)?)
     }
 
     // -- account-aware key helpers ----------------------------------------

@@ -168,6 +168,168 @@ enum Command {
         #[command(subcommand)]
         action: AuthAction,
     },
+    /// OAuth sign-in for remote (HTTP) MCP servers.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum McpAction {
+    /// Sign in to an MCP server (OAuth 2.1 + PKCE). Tokens go to
+    /// ~/.rness/mcp-credentials.json and are refreshed automatically.
+    Login {
+        /// Server URL (e.g. https://mcp.linear.app/mcp), or the name of a
+        /// server already signed in once.
+        server: String,
+        /// No browser: print the address, then paste the URL the browser
+        /// lands on after signing in (SSH, containers).
+        #[arg(long)]
+        manual: bool,
+        /// Pre-registered OAuth client id (skips dynamic registration).
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Secret of the pre-registered client, if it has one.
+        #[arg(long, requires = "client_id")]
+        client_secret: Option<String>,
+        /// Space-separated scopes overriding discovery.
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// Forget an MCP server's tokens (and revoke them when supported).
+    Logout {
+        /// Server URL or name.
+        server: String,
+        /// Delete locally without asking the server to revoke.
+        #[arg(long)]
+        no_revoke: bool,
+    },
+    /// List MCP servers with stored OAuth credentials.
+    Status {
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// A server argument: a URL as is, or a name remembered in the store.
+fn mcp_server_url(store: &rness_mcp::auth::McpAuthStore, server: &str) -> anyhow::Result<String> {
+    if server.contains("://") {
+        return Ok(server.trim().to_string());
+    }
+    store.url_for_name(server)?.with_context(|| {
+        format!(
+            "no MCP server named '{server}' has signed in yet; pass its URL \
+             (rness mcp login https://…), or use /mcp login {server} inside rness"
+        )
+    })
+}
+
+async fn run_mcp(action: McpAction) -> anyhow::Result<()> {
+    use rness_mcp::auth::{self, LoginIo, LoginOptions, McpAuthStore};
+    use std::io::{IsTerminal as _, Write as _};
+    let store = McpAuthStore::new(McpAuthStore::default_path());
+    match action {
+        McpAction::Login {
+            server,
+            manual,
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            let url = mcp_server_url(&store, &server)?;
+            let mut options = LoginOptions::new(store.clone());
+            options.name = (!server.contains("://")).then(|| server.clone());
+            options.client_id = client_id;
+            options.client_secret = client_secret;
+            options.scope = scope;
+            // Pasting the landing URL always works (also in browser mode,
+            // when the redirect cannot reach this machine).
+            let paste = (manual || std::io::stdin().is_terminal()).then(|| {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    use tokio::io::AsyncBufReadExt as _;
+                    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if tx.send(line).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                rx
+            });
+            let io = LoginIo {
+                on_url: Box::new(move |authorize, _redirect| {
+                    if manual {
+                        println!(
+                            "Open this address in any browser and sign in:\n\n  {authorize}\n"
+                        );
+                        print!("Then paste the full URL the browser lands on > ");
+                    } else {
+                        println!("If the browser didn't open, visit:\n\n  {authorize}\n");
+                        println!(
+                            "Waiting for authorization… (or paste the URL the browser lands on)"
+                        );
+                        let _ = open::that(authorize);
+                    }
+                    let _ = std::io::stdout().flush();
+                }),
+                paste,
+                on_invalid_paste: Box::new(|why| {
+                    print!("{why}\nPaste the full URL the browser lands on > ");
+                    let _ = std::io::stdout().flush();
+                }),
+            };
+            let outcome = auth::login(&url, options, io).await?;
+            println!("\nSigned in to {} ({}).", outcome.url, outcome.issuer);
+            if let Some(scope) = &outcome.scope {
+                println!("Scopes: {scope}");
+            }
+            if !outcome.refreshable {
+                println!("No refresh token was issued: sign in again when the token expires.");
+            }
+            println!("Reconnect the server in running sessions (/mcp reconnect <name>).");
+        }
+        McpAction::Logout { server, no_revoke } => {
+            let url = mcp_server_url(&store, &server)?;
+            if auth::logout(&store, &url, !no_revoke).await? {
+                println!("Signed out of {url}.");
+            } else {
+                println!("No stored credentials for {url}.");
+            }
+        }
+        McpAction::Status { json } => {
+            let servers = auth::status(&store)?;
+            if json {
+                for s in &servers {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "url": s.url, "name": s.name, "issuer": s.issuer,
+                            "client": s.client, "scope": s.scope,
+                            "expires_at": s.expires_at, "expired": s.expired,
+                            "refreshable": s.refreshable,
+                        })
+                    );
+                }
+                return Ok(());
+            }
+            if servers.is_empty() {
+                println!("No MCP servers signed in ({}).", store.path().display());
+            }
+            for s in servers {
+                let state = match (s.expired, s.refreshable) {
+                    (false, _) => "signed in",
+                    (true, true) => "expired (refreshes on next use)",
+                    (true, false) => "expired: sign in again",
+                };
+                let name = s.name.map(|n| format!("{n}  ")).unwrap_or_default();
+                println!("{name}{}  {state}  [{}]", s.url, s.client);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(clap::Subcommand)]
@@ -377,6 +539,7 @@ async fn run() -> anyhow::Result<u8> {
             Command::Send(_) => unreachable!("handled before provider/config initialization"),
             Command::Auth { action } => run_auth(action).await,
             Command::Plugin { action } => run_plugin(action),
+            Command::Mcp { action } => run_mcp(action).await,
         }
         .map(|()| 0);
     }

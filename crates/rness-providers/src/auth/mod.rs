@@ -6,8 +6,10 @@
 
 pub mod github_copilot;
 pub mod openai;
-pub mod pkce;
 pub mod store;
+
+/// PKCE helpers (shared with MCP logins).
+pub use rness_oauth::pkce;
 
 use serde::Deserialize;
 use serde_json::json;
@@ -47,25 +49,7 @@ pub enum AuthError {
 }
 
 /// Does a token-endpoint error response say the grant itself is bad?
-/// Standard OAuth `{"error":"invalid_grant"}`, plus the `refresh_token_*`
-/// codes some issuers put in `error` or `error.code`.
-pub(crate) fn is_invalid_grant(status: reqwest::StatusCode, body: &str) -> bool {
-    if status != reqwest::StatusCode::BAD_REQUEST && status != reqwest::StatusCode::UNAUTHORIZED {
-        return false;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
-    let code = match &value["error"] {
-        serde_json::Value::String(code) => code.as_str(),
-        serde_json::Value::Object(error) => error
-            .get("code")
-            .and_then(|c| c.as_str())
-            .unwrap_or_default(),
-        _ => "",
-    };
-    code == "invalid_grant" || code.starts_with("refresh_token_")
-}
+pub(crate) use rness_oauth::is_invalid_grant;
 
 /// How long a refresh waits for another process's refresh to finish.
 pub const REFRESH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -546,66 +530,13 @@ async fn finish_login(
     Ok(tokens)
 }
 
-/// Extract the query string from `GET <path>?... HTTP/1.1`.
-pub(crate) fn callback_query(request: &str, path: &str) -> Option<String> {
-    let line = request.lines().next()?;
-    let target = line.split_whitespace().nth(1)?;
-    let (route, query) = target.split_once('?')?;
-    (route == path).then(|| query.to_string())
-}
+// The redirect-leg helpers are shared with MCP logins (`rness-oauth`).
+pub(crate) use rness_oauth::callback::{
+    query_param, request_query as callback_query, respond_html,
+};
 
 fn parse_callback_query(request: &str) -> Option<String> {
     callback_query(request, "/callback")
-}
-
-pub(crate) fn query_param(query: &str, name: &str) -> Option<String> {
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        (k == name).then(|| url_decode(v))
-    })
-}
-
-fn url_decode(s: &str) -> String {
-    let mut out = Vec::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
-                out.push(bytes[i]);
-                i += 1;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-pub(crate) async fn respond_html(
-    stream: &mut tokio::net::TcpStream,
-    message: &str,
-) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let body = format!(
-        "<!DOCTYPE html><html><body><h2>{message}</h2><script>window.close()</script></body></html>"
-    );
-    let response = format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(response.as_bytes()).await
 }
 
 // -- credential resolution (per-request) -----------------------------------

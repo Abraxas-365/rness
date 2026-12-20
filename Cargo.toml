@@ -9,6 +9,7 @@ members = [
     "crates/rness-tools",
     "crates/rness-lua",
     "crates/rness-mcp",
+    "crates/rness-oauth",
     "crates/rness-tui",
     "crates/rness-server",
     "crates/rness-acp",
@@ -99,6 +100,7 @@ rness-kernel = { path = "crates/rness-kernel" }
 rness-protocol = { path = "crates/rness-protocol" }
 rness-engine = { path = "crates/rness-engine" }
 rness-mcp = { path = "crates/rness-mcp" }
+rness-oauth = { path = "crates/rness-oauth" }
 rness-providers = { path = "crates/rness-providers" }
 rness-tools = { path = "crates/rness-tools" }
 rness-lua = { path = "crates/rness-lua" }

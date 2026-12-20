@@ -89,6 +89,40 @@ The retry budget is per explicit connect (not reset after a short-lived successf
 handshake). Disconnect cancels retries. Calls with uncertain outcomes are never
 replayed; callers must decide whether retrying a mutation is safe.
 
+### OAuth for HTTP servers
+
+Remote servers that answer `401` with a Bearer challenge (Linear, Atlassian, …)
+use OAuth 2.1 per the MCP authorization spec: protected-resource and
+authorization-server discovery, dynamic client registration, PKCE (S256), the
+RFC 8707 `resource` parameter, and RFC 9207 `iss` checks. Sign in once:
+
+- in a session: `/mcp login <name>` (default flavor `plugins/mcp.lua`; opens the
+  browser, waits for the loopback redirect, then connects);
+- in a terminal: `rness mcp login <url>` (add `--manual` over SSH and paste the
+  URL the browser lands on), then `/mcp reconnect <name>`.
+
+`rness mcp status` lists sign-ins and `rness mcp logout <name|url>` forgets
+(and revokes) them. Tokens live in `~/.rness/mcp-credentials.json` (0600, keyed
+by server URL, `$RNESS_HOME` honored) and refresh before expiry; a `401`
+refreshes once and retries the request once, and parallel rness processes share
+one refresh. Connecting never opens a browser: a server needing a sign-in stays
+listed as `needs_login` (`rness.mcp.status()`), the session shows a notice, and
+the model is told once to ask for `/mcp login <name>`
+(`rness.mcp_ui = { model = false, open_browser = false }` turns those off).
+
+```lua
+rness.mcp.connect {
+  name = "linear",
+  url = "https://mcp.linear.app/mcp",
+  background = true,
+  -- auth = "auto" (default) | "none" | { client_id = "...", client_secret = "...", scopes = "a b" }
+}
+```
+
+An explicit `Authorization` header disables OAuth for that server. Discovery
+refuses metadata whose resource or issuer does not match the server, and
+non-HTTPS endpoints (except loopback for loopback servers).
+
 SSE recovery has its own bounded budget: `max_attempts` (0–100) per POST stream
 or per standalone stream lifetime. `retry_delay_ms` (1–60000) is a fixed local
 retry delay; server `retry:` hints do not override it. `idle_timeout_ms`

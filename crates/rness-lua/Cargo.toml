@@ -13,6 +13,7 @@ rness-kernel.workspace = true
 rness-protocol.workspace = true
 rness-engine.workspace = true
 rness-mcp.workspace = true
+open.workspace = true
 mlua.workspace = true
 regex.workspace = true
 async-trait.workspace = true
@@ -29,6 +30,7 @@ reqwest = { workspace = true, features = ["blocking"] }
 libc = "0.2"
 
 [dev-dependencies]
+axum.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 rness-tui.workspace = true
 tempfile.workspace = true

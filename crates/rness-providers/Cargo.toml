@@ -28,6 +28,7 @@ rand.workspace = true
 open.workspace = true
 jiff.workspace = true
 dirs.workspace = true
+rness-oauth.workspace = true
 
 [dev-dependencies]
 image.workspace = true

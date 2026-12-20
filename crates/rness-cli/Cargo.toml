@@ -23,6 +23,7 @@ rness-lua.workspace = true
 rness-tui.workspace = true
 rness-server.workspace = true
 rness-acp.workspace = true
+rness-mcp.workspace = true
 axum.workspace = true
 clap.workspace = true
 dirs.workspace = true

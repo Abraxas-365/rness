@@ -49,11 +49,17 @@ pub struct HttpServer {
     pub headers: Vec<(String, String)>,
     pub timeout: Duration,
     pub sse: SsePolicy,
+    /// OAuth (MCP authorization). Ignored when `headers` sets
+    /// `Authorization` itself.
+    pub auth: crate::auth::AuthConfig,
 }
 
 pub(crate) struct HttpTransport {
     pub spec: HttpServer,
     client: reqwest::Client,
+    /// `None`: OAuth disabled (explicit `Authorization` header or
+    /// `auth = false`).
+    pub(crate) auth: Option<Arc<crate::auth::McpAuth>>,
     session: Mutex<Option<String>>,
     version: Mutex<Option<String>>,
 }
@@ -146,6 +152,7 @@ impl HttpTransport {
             return Err(error("MCP requires HTTPS (HTTP allowed only on loopback), without URL credentials or fragments"));
         }
         let mut headers = HeaderMap::new();
+        let mut explicit_authorization = false;
         for (key, value) in &spec.headers {
             let name = HeaderName::from_bytes(key.as_bytes())
                 .map_err(|_| error("invalid MCP header name"))?;
@@ -161,6 +168,7 @@ impl HttpTransport {
             ) {
                 return Err(error("MCP transport header cannot be overridden"));
             }
+            explicit_authorization |= name == reqwest::header::AUTHORIZATION;
             headers.insert(
                 name,
                 HeaderValue::from_str(value).map_err(|_| error("invalid MCP header value"))?,
@@ -175,9 +183,12 @@ impl HttpTransport {
             .connect_timeout(spec.timeout)
             .build()
             .map_err(|_| error("MCP HTTP client setup failed"))?;
+        let auth = (!explicit_authorization && spec.auth.mode != crate::auth::AuthMode::None)
+            .then(|| crate::auth::McpAuth::new(&spec.name, &spec.url, &spec.auth, spec.timeout));
         Ok(Arc::new(Self {
             spec,
             client,
+            auth,
             session: Mutex::new(None),
             version: Mutex::new(None),
         }))
@@ -205,6 +216,89 @@ impl HttpTransport {
             request = request.header("MCP-Protocol-Version", version);
         }
         request
+    }
+    /// A token failure: a needed sign-in, or a retryable refresh failure.
+    fn token_error(&self, error: crate::auth::TokenError) -> McpError {
+        match error {
+            crate::auth::TokenError::NeedsLogin(reason) => self.auth_required(reason),
+            crate::auth::TokenError::Transient(reason) => {
+                self.error(format!("OAuth token refresh failed (retryable): {reason}"))
+            }
+        }
+    }
+    fn auth_required(&self, reason: impl Into<String>) -> McpError {
+        McpError::AuthRequired {
+            server: self.spec.name.clone(),
+            url: self.spec.url.clone(),
+            reason: reason.into(),
+        }
+    }
+    /// Send with the OAuth bearer token (when logged in). A 401 to a
+    /// request that carried a token refreshes it and retries exactly once
+    /// (the server rejected the request before processing it). A Bearer
+    /// challenge with no usable token, or a 403 `insufficient_scope`,
+    /// becomes [`McpError::AuthRequired`]. Transport errors are returned
+    /// inside `Ok` so callers keep their own wording.
+    async fn send_authed(
+        &self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<Result<reqwest::Response, reqwest::Error>, McpError> {
+        let Some(auth) = &self.auth else {
+            return Ok(build().send().await);
+        };
+        let mut token = auth
+            .token()
+            .await
+            .map_err(|error| self.token_error(error))?;
+        let mut retried = false;
+        loop {
+            let mut request = build();
+            if let Some(token) = &token {
+                request = request.bearer_auth(token);
+            }
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => return Ok(Err(error)),
+            };
+            let status = response.status();
+            if status != reqwest::StatusCode::UNAUTHORIZED
+                && status != reqwest::StatusCode::FORBIDDEN
+            {
+                return Ok(Ok(response));
+            }
+            let values: Vec<&str> = response
+                .headers()
+                .get_all("www-authenticate")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            let challenge = crate::auth::challenge::bearer(values);
+            if status == reqwest::StatusCode::FORBIDDEN {
+                return match challenge {
+                    Some(c) if c.error.as_deref() == Some("insufficient_scope") => Err(self
+                        .auth_required(format!(
+                            "the token lacks the required scope{}",
+                            c.scope.map(|s| format!(" ({s})")).unwrap_or_default()
+                        ))),
+                    _ => Ok(Ok(response)),
+                };
+            }
+            match (&token, retried) {
+                (Some(sent), false) => {
+                    let fresh = auth
+                        .after_unauthorized(sent)
+                        .await
+                        .map_err(|error| self.token_error(error))?;
+                    token = Some(fresh);
+                    retried = true;
+                }
+                (Some(_), true) => {
+                    return Err(self.auth_required("the server rejected a freshly refreshed token"))
+                }
+                (None, _) if challenge.is_some() => return Err(self.auth_required("not logged in")),
+                (None, _) => return Ok(Ok(response)),
+            }
+        }
     }
     pub fn set_version(&self, version: &str) -> Result<(), McpError> {
         if !crate::SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
@@ -238,11 +332,12 @@ impl HttpTransport {
         if let Some(id) = msg.get("id") {
             let reply = crate::server_request_reply(id, method);
             let accepted = self
-                .request(reqwest::Method::POST)
-                .timeout(self.spec.timeout)
-                .json(&reply)
-                .send()
-                .await
+                .send_authed(|| {
+                    self.request(reqwest::Method::POST)
+                        .timeout(self.spec.timeout)
+                        .json(&reply)
+                })
+                .await?
                 .map_err(|_| self.error("MCP server-request reply failed"))?;
             if accepted.status() != reqwest::StatusCode::ACCEPTED {
                 return Err(self.error("MCP server-request reply expected HTTP 202"));
@@ -310,13 +405,16 @@ impl HttpTransport {
         }
     }
     async fn get(&self, cursor: Option<&str>) -> Result<reqwest::Response, McpError> {
-        let mut request = self.request(reqwest::Method::GET);
-        if let Some(id) = cursor {
-            request = request.header("Last-Event-ID", id);
-        }
-        tokio::time::timeout(self.spec.timeout, request.send())
+        let build = || {
+            let mut request = self.request(reqwest::Method::GET);
+            if let Some(id) = cursor {
+                request = request.header("Last-Event-ID", id);
+            }
+            request
+        };
+        tokio::time::timeout(self.spec.timeout, self.send_authed(build))
             .await
-            .map_err(|_| self.error("MCP GET header timeout"))?
+            .map_err(|_| self.error("MCP GET header timeout"))??
             .map_err(|_| self.error("MCP GET failed"))
     }
     /// Lifetime retry budget for the standalone stream; 405 is optional-feature refusal.
@@ -357,14 +455,16 @@ impl HttpTransport {
         if body.len() > MAX_FRAME_BYTES {
             return Err(self.error("outgoing MCP frame exceeds 16 MiB"));
         }
+        let body = bytes::Bytes::from(body);
         let sent_session = self.session.lock().unwrap().is_some();
         let response = self
-            .request(reqwest::Method::POST)
-            .timeout(self.spec.timeout)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await
+            .send_authed(|| {
+                self.request(reqwest::Method::POST)
+                    .timeout(self.spec.timeout)
+                    .header("Content-Type", "application/json")
+                    .body(body.clone())
+            })
+            .await?
             .map_err(|_| {
                 self.error("MCP HTTP request failed (outcome may be unknown; not replayed)")
             })?;
@@ -486,9 +586,10 @@ impl HttpTransport {
     pub async fn close(&self) {
         if self.session.lock().unwrap().is_some() {
             let _ = self
-                .request(reqwest::Method::DELETE)
-                .timeout(self.spec.timeout)
-                .send()
+                .send_authed(|| {
+                    self.request(reqwest::Method::DELETE)
+                        .timeout(self.spec.timeout)
+                })
                 .await;
         }
     }
