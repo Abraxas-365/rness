@@ -1379,7 +1379,10 @@ impl App {
                     content: content.clone(),
                 }) {
                     Ok(None) => {
-                        self.model.entries.push(Entry::User { content, source: None });
+                        self.model.entries.push(Entry::User {
+                            content,
+                            source: None,
+                        });
                         self.apply(Action::Custom(
                             "input:images-submitted".into(),
                             serde_json::Value::Null,
@@ -1491,7 +1494,10 @@ impl App {
                     intent,
                     content: content.clone(),
                 }) {
-                    Ok(None) => self.model.entries.push(Entry::User { content, source: None }),
+                    Ok(None) => self.model.entries.push(Entry::User {
+                        content,
+                        source: None,
+                    }),
                     Ok(Some(message)) => self.model.entries.push(Entry::Notice(message)),
                     Err(error) => self.model.entries.push(Entry::Notice(error)),
                 }
@@ -1977,7 +1983,8 @@ pub async fn run(
         if app.terminal_title {
             let wanted = terminal_title_text(app.model.title.as_deref());
             if shown_title.as_deref() != Some(wanted.as_str()) {
-                let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle(&wanted));
+                let _ =
+                    crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle(&wanted));
                 shown_title = Some(wanted);
             }
         }
@@ -2011,8 +2018,14 @@ mod tests {
     fn titles_fold_from_history_and_frames_into_terminal_title() {
         let mut model = Model::new("s".into(), "m".into());
         assert_eq!(terminal_title_text(model.title.as_deref()), "rness");
-        model.apply_frame(&Frame::TitleChanged { session: "s".into(), title: "Fix \u{1b}parser".into() });
-        assert_eq!(terminal_title_text(model.title.as_deref()), "Fix parser — rness");
+        model.apply_frame(&Frame::TitleChanged {
+            session: "s".into(),
+            title: "Fix \u{1b}parser".into(),
+        });
+        assert_eq!(
+            terminal_title_text(model.title.as_deref()),
+            "Fix parser — rness"
+        );
         assert_eq!(terminal_title_text(Some("  ")), "rness");
     }
 
@@ -2570,13 +2583,28 @@ mod tests {
             Slots::default(),
             backend,
         );
-        app.apply_frame(&Frame::Notice { session: "s".into(), text: "Title: A".into() });
-        assert!(app.model.entries.contains(&Entry::Notice("Title: A".into())));
-        app.apply_frame(&Frame::Notice { session: "other".into(), text: "Title: B".into() });
-        assert!(!app.model.entries.contains(&Entry::Notice("Title: B".into())));
+        app.apply_frame(&Frame::Notice {
+            session: "s".into(),
+            text: "Title: A".into(),
+        });
+        assert!(app
+            .model
+            .entries
+            .contains(&Entry::Notice("Title: A".into())));
+        app.apply_frame(&Frame::Notice {
+            session: "other".into(),
+            text: "Title: B".into(),
+        });
+        assert!(!app
+            .model
+            .entries
+            .contains(&Entry::Notice("Title: B".into())));
         app.apply(Action::SwitchSession("other".into()));
         app.reconcile();
-        assert!(app.model.entries.contains(&Entry::Notice("Title: B".into())));
+        assert!(app
+            .model
+            .entries
+            .contains(&Entry::Notice("Title: B".into())));
     }
 
     #[test]

@@ -35,7 +35,10 @@ impl From<String> for HookMessage {
 
 impl From<&str> for HookMessage {
     fn from(text: &str) -> Self {
-        Self { text: text.into(), tag: None }
+        Self {
+            text: text.into(),
+            tag: None,
+        }
     }
 }
 
@@ -163,11 +166,7 @@ pub trait LoopHooks: Send + Sync {
 
     /// Called just before the model request is sent. Currently observe-only;
     /// a future phase will let it return config overrides.
-    async fn request(
-        &self,
-        event: &LoopEvent,
-        cancel: &CancellationToken,
-    ) -> Result<(), String> {
+    async fn request(&self, event: &LoopEvent, cancel: &CancellationToken) -> Result<(), String> {
         let _ = (event, cancel);
         Ok(())
     }

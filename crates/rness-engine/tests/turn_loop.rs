@@ -453,12 +453,15 @@ async fn pre_step_compaction_and_overflow_retry_rederive_from_log() {
             .find(|e| matches!(e.event, SessionEvent::CompactionStarted { .. }))
             .unwrap();
         // The summarizer input is not stored (reconstructable from sources).
-        assert!(matches!(&started.event, SessionEvent::CompactionStarted { request, sources, estimated_input, .. }
-            if request.is_null() && !sources.is_empty() && *estimated_input > 0));
+        assert!(
+            matches!(&started.event, SessionEvent::CompactionStarted { request, sources, estimated_input, .. }
+            if request.is_null() && !sources.is_empty() && *estimated_input > 0)
+        );
         assert!(!history
             .iter()
             .any(|e| matches!(e.event, SessionEvent::CompactionRequest { .. })));
-        let raw = std::fs::read_to_string(dir.path().join(log.session()).join("session.v1.jsonl")).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(log.session()).join("session.v1.jsonl"))
+            .unwrap();
         assert!(!raw.contains("\"request\"") && !raw.contains("compaction/request"));
         // Committed: the summary is the result, so its stream is not kept
         // (rness.record_stream is off by default).
@@ -2052,20 +2055,46 @@ mod loop_hooks_tests {
     }
     #[async_trait]
     impl LoopHooks for ScriptedLoop {
-        async fn pre_step(&self, ev: &LoopEvent, _: &CancellationToken) -> Result<PreStepDecision, String> {
-            self.log.lock().unwrap().push(format!("pre_step:{}:{}", ev.turn, ev.step));
+        async fn pre_step(
+            &self,
+            ev: &LoopEvent,
+            _: &CancellationToken,
+        ) -> Result<PreStepDecision, String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("pre_step:{}:{}", ev.turn, ev.step));
             Ok(self.pre_step.lock().unwrap().pop().unwrap_or_default())
         }
         async fn request(&self, ev: &LoopEvent, _: &CancellationToken) -> Result<(), String> {
-            self.log.lock().unwrap().push(format!("request:{}:{}", ev.turn, ev.step));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("request:{}:{}", ev.turn, ev.step));
             Ok(())
         }
-        async fn request_error(&self, ev: &LoopEvent, err: &RequestError, _: &CancellationToken) -> Result<RequestErrorAction, String> {
-            self.log.lock().unwrap().push(format!("request_error:{}:{}:{}", ev.turn, ev.step, err.code));
+        async fn request_error(
+            &self,
+            ev: &LoopEvent,
+            err: &RequestError,
+            _: &CancellationToken,
+        ) -> Result<RequestErrorAction, String> {
+            self.log.lock().unwrap().push(format!(
+                "request_error:{}:{}:{}",
+                ev.turn, ev.step, err.code
+            ));
             Ok(self.request_error.lock().unwrap().pop().unwrap_or_default())
         }
-        async fn turn_stopping(&self, ev: &LoopEvent, stop: &rness_engine::turn::hooks::TurnStop, _: &CancellationToken) -> Result<TurnStoppingAction, String> {
-            self.log.lock().unwrap().push(format!("turn_stopping:{}:{}:{:?}", ev.turn, ev.step, stop.stop));
+        async fn turn_stopping(
+            &self,
+            ev: &LoopEvent,
+            stop: &rness_engine::turn::hooks::TurnStop,
+            _: &CancellationToken,
+        ) -> Result<TurnStoppingAction, String> {
+            self.log.lock().unwrap().push(format!(
+                "turn_stopping:{}:{}:{:?}",
+                ev.turn, ev.step, stop.stop
+            ));
             Ok(self.turn_stopping.lock().unwrap().pop().unwrap_or_default())
         }
     }
@@ -2079,7 +2108,8 @@ mod loop_hooks_tests {
             intent: UserIntent::Followup,
             content: vec![ContentPart::Text { text: "hi".into() }],
             source: None,
-        })).unwrap();
+        }))
+        .unwrap();
         let provider = Scripted::new(vec![
             // Should never be reached.
             StepOutcome::Committed(assistant("never", StopReason::EndTurn, vec![])),
@@ -2087,13 +2117,25 @@ mod loop_hooks_tests {
         let hooks = ScriptedLoop::new();
         hooks.pre_step.lock().unwrap().push(PreStepDecision::Reject);
         let outcome = run_turn(
-            &store, &mut log, &provider, &ToolRegistry::default(),
-            &TurnConfig::default(), &CancellationToken::new(),
-            &mut no_steers(), 1, &|_| {},
+            &store,
+            &mut log,
+            &provider,
+            &ToolRegistry::default(),
+            &TurnConfig::default(),
+            &CancellationToken::new(),
+            &mut no_steers(),
+            1,
+            &|_| {},
             Some(&hooks),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, TurnOutcome::Completed);
-        assert_eq!(provider.seen_contexts.lock().unwrap().len(), 0, "model should not be called");
+        assert_eq!(
+            provider.seen_contexts.lock().unwrap().len(),
+            0,
+            "model should not be called"
+        );
         assert_eq!(hooks.log.lock().unwrap().as_slice(), &["pre_step:1:1"]);
     }
 
@@ -2106,36 +2148,68 @@ mod loop_hooks_tests {
             intent: UserIntent::Followup,
             content: vec![ContentPart::Text { text: "hi".into() }],
             source: None,
-        })).unwrap();
-        let provider = Scripted::new(vec![
-            StepOutcome::Committed(assistant("ok", StopReason::EndTurn, vec![])),
-        ]);
+        }))
+        .unwrap();
+        let provider = Scripted::new(vec![StepOutcome::Committed(assistant(
+            "ok",
+            StopReason::EndTurn,
+            vec![],
+        ))]);
         let hooks = ScriptedLoop::new();
-        hooks.pre_step.lock().unwrap().push(PreStepDecision::EnterWithMessages {
-            messages: vec![
-                "injected context".into(),
-                rness_engine::turn::hooks::HookMessage { text: "tagged".into(), tag: Some("time".into()) },
-            ],
-        });
+        hooks
+            .pre_step
+            .lock()
+            .unwrap()
+            .push(PreStepDecision::EnterWithMessages {
+                messages: vec![
+                    "injected context".into(),
+                    rness_engine::turn::hooks::HookMessage {
+                        text: "tagged".into(),
+                        tag: Some("time".into()),
+                    },
+                ],
+            });
         let outcome = run_turn(
-            &store, &mut log, &provider, &ToolRegistry::default(),
-            &TurnConfig::default(), &CancellationToken::new(),
-            &mut no_steers(), 1, &|_| {},
+            &store,
+            &mut log,
+            &provider,
+            &ToolRegistry::default(),
+            &TurnConfig::default(),
+            &CancellationToken::new(),
+            &mut no_steers(),
+            1,
+            &|_| {},
             Some(&hooks),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, TurnOutcome::Completed);
         // The injected message should appear in model context.
         let texts = provider.seen_texts.lock().unwrap();
-        assert!(texts[0].contains("injected context"), "model should see injected text: {}", texts[0]);
-        assert!(texts[0].contains("tagged"), "tagged hook text reaches the model: {}", texts[0]);
+        assert!(
+            texts[0].contains("injected context"),
+            "model should see injected text: {}",
+            texts[0]
+        );
+        assert!(
+            texts[0].contains("tagged"),
+            "tagged hook text reaches the model: {}",
+            texts[0]
+        );
         drop(texts);
         // Tags persist on the durable source; untagged stays None.
-        let tags: Vec<_> = store.history(log.session()).unwrap().into_iter().filter_map(|e| match std::sync::Arc::unwrap_or_clone(e).event {
-            SessionEvent::UserMessage(UserMessage {
-                source: Some(rness_protocol::events::MessageSource::Hook { tag, .. }), ..
-            }) => Some(tag),
-            _ => None,
-        }).collect();
+        let tags: Vec<_> = store
+            .history(log.session())
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match std::sync::Arc::unwrap_or_clone(e).event {
+                SessionEvent::UserMessage(UserMessage {
+                    source: Some(rness_protocol::events::MessageSource::Hook { tag, .. }),
+                    ..
+                }) => Some(tag),
+                _ => None,
+            })
+            .collect();
         assert_eq!(tags, vec![None, Some("time".to_string())]);
     }
 
@@ -2148,28 +2222,49 @@ mod loop_hooks_tests {
             intent: UserIntent::Followup,
             content: vec![ContentPart::Text { text: "hi".into() }],
             source: None,
-        })).unwrap();
+        }))
+        .unwrap();
         let provider = Scripted::new(vec![
             StepOutcome::Committed(assistant("first", StopReason::EndTurn, vec![])),
             StepOutcome::Committed(assistant("second", StopReason::EndTurn, vec![])),
         ]);
         let hooks = ScriptedLoop::new();
         // First turn_stopping: continue with a message. Second: stop.
-        hooks.turn_stopping.lock().unwrap().push(TurnStoppingAction::Stop);
-        hooks.turn_stopping.lock().unwrap().push(TurnStoppingAction::Continue {
-            messages: vec!["keep going".into()],
-        });
+        hooks
+            .turn_stopping
+            .lock()
+            .unwrap()
+            .push(TurnStoppingAction::Stop);
+        hooks
+            .turn_stopping
+            .lock()
+            .unwrap()
+            .push(TurnStoppingAction::Continue {
+                messages: vec!["keep going".into()],
+            });
         // Note: pop() takes the last element, so Continue is first.
         let outcome = run_turn(
-            &store, &mut log, &provider, &ToolRegistry::default(),
-            &TurnConfig::default(), &CancellationToken::new(),
-            &mut no_steers(), 1, &|_| {},
+            &store,
+            &mut log,
+            &provider,
+            &ToolRegistry::default(),
+            &TurnConfig::default(),
+            &CancellationToken::new(),
+            &mut no_steers(),
+            1,
+            &|_| {},
             Some(&hooks),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, TurnOutcome::Completed);
         assert_eq!(provider.seen_contexts.lock().unwrap().len(), 2, "two steps");
         let texts = provider.seen_texts.lock().unwrap();
-        assert!(texts[1].contains("keep going"), "model should see steer: {}", texts[1]);
+        assert!(
+            texts[1].contains("keep going"),
+            "model should see steer: {}",
+            texts[1]
+        );
     }
 
     #[tokio::test]
@@ -2179,9 +2274,12 @@ mod loop_hooks_tests {
         let mut log = store.create(None).unwrap();
         log.append(&SessionEvent::UserMessage(UserMessage {
             intent: UserIntent::Followup,
-            content: vec![ContentPart::Text { text: "write it all".into() }],
+            content: vec![ContentPart::Text {
+                text: "write it all".into(),
+            }],
             source: None,
-        })).unwrap();
+        }))
+        .unwrap();
         // The truncated tool call was dropped by the provider: an empty
         // MaxTokens message, then a normal answer after the hook's steer.
         let provider = Scripted::new(vec![
@@ -2189,22 +2287,49 @@ mod loop_hooks_tests {
             StepOutcome::Committed(assistant("split", StopReason::EndTurn, vec![])),
         ]);
         let hooks = ScriptedLoop::new();
-        hooks.turn_stopping.lock().unwrap().push(TurnStoppingAction::Stop);
-        hooks.turn_stopping.lock().unwrap().push(TurnStoppingAction::Continue {
-            messages: vec!["output was cut; split it".into()],
-        });
+        hooks
+            .turn_stopping
+            .lock()
+            .unwrap()
+            .push(TurnStoppingAction::Stop);
+        hooks
+            .turn_stopping
+            .lock()
+            .unwrap()
+            .push(TurnStoppingAction::Continue {
+                messages: vec!["output was cut; split it".into()],
+            });
         let outcome = run_turn(
-            &store, &mut log, &provider, &ToolRegistry::default(),
-            &TurnConfig::default(), &CancellationToken::new(),
-            &mut no_steers(), 1, &|_| {},
+            &store,
+            &mut log,
+            &provider,
+            &ToolRegistry::default(),
+            &TurnConfig::default(),
+            &CancellationToken::new(),
+            &mut no_steers(),
+            1,
+            &|_| {},
             Some(&hooks),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, TurnOutcome::Completed);
         let entries = hooks.log.lock().unwrap();
-        let stops: Vec<_> = entries.iter().filter(|e| e.starts_with("turn_stopping")).cloned().collect();
-        assert_eq!(stops, vec!["turn_stopping:1:1:MaxTokens", "turn_stopping:1:2:EndTurn"]);
+        let stops: Vec<_> = entries
+            .iter()
+            .filter(|e| e.starts_with("turn_stopping"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            stops,
+            vec!["turn_stopping:1:1:MaxTokens", "turn_stopping:1:2:EndTurn"]
+        );
         let texts = provider.seen_texts.lock().unwrap();
-        assert!(texts[1].contains("output was cut"), "model sees the steer: {}", texts[1]);
+        assert!(
+            texts[1].contains("output was cut"),
+            "model sees the steer: {}",
+            texts[1]
+        );
     }
 
     #[tokio::test]
@@ -2216,23 +2341,43 @@ mod loop_hooks_tests {
             intent: UserIntent::Followup,
             content: vec![ContentPart::Text { text: "hi".into() }],
             source: None,
-        })).unwrap();
+        }))
+        .unwrap();
         let provider = Scripted::new(vec![
             StepOutcome::Failed {
-                error: ProviderError { code: "RATE_LIMIT", retryable: false, message: "too fast".into(), retry_after: None },
+                error: ProviderError {
+                    code: "RATE_LIMIT",
+                    retryable: false,
+                    message: "too fast".into(),
+                    retry_after: None,
+                },
                 partial: vec![],
             },
             StepOutcome::Committed(assistant("recovered", StopReason::EndTurn, vec![])),
         ]);
         let hooks = ScriptedLoop::new();
-        hooks.request_error.lock().unwrap().push(RequestErrorAction::Retry);
+        hooks
+            .request_error
+            .lock()
+            .unwrap()
+            .push(RequestErrorAction::Retry);
         let outcome = run_turn(
-            &store, &mut log, &provider, &ToolRegistry::default(),
-            &TurnConfig { max_retries: 0, ..Default::default() },
+            &store,
+            &mut log,
+            &provider,
+            &ToolRegistry::default(),
+            &TurnConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
             &CancellationToken::new(),
-            &mut no_steers(), 1, &|_| {},
+            &mut no_steers(),
+            1,
+            &|_| {},
             Some(&hooks),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, TurnOutcome::Completed);
         let log_entries = hooks.log.lock().unwrap();
         assert!(log_entries.contains(&"request_error:1:1:RATE_LIMIT".to_string()));
@@ -2247,7 +2392,8 @@ mod loop_hooks_tests {
             intent: UserIntent::Followup,
             content: vec![ContentPart::Text { text: "hi".into() }],
             source: None,
-        })).unwrap();
+        }))
+        .unwrap();
         let tools = ToolRegistry::default();
         tools.register(Arc::new(Echo));
         let provider = Scripted::new(vec![
@@ -2256,14 +2402,34 @@ mod loop_hooks_tests {
         ]);
         let hooks = ScriptedLoop::new();
         let outcome = run_turn(
-            &store, &mut log, &provider, &tools,
-            &TurnConfig::default(), &CancellationToken::new(),
-            &mut no_steers(), 1, &|_| {},
+            &store,
+            &mut log,
+            &provider,
+            &tools,
+            &TurnConfig::default(),
+            &CancellationToken::new(),
+            &mut no_steers(),
+            1,
+            &|_| {},
             Some(&hooks),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, TurnOutcome::Completed);
         let log_entries = hooks.log.lock().unwrap();
-        assert_eq!(log_entries.iter().filter(|l| l.starts_with("request:")).count(), 2);
-        assert_eq!(log_entries.iter().filter(|l| l.starts_with("pre_step:")).count(), 2);
+        assert_eq!(
+            log_entries
+                .iter()
+                .filter(|l| l.starts_with("request:"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            log_entries
+                .iter()
+                .filter(|l| l.starts_with("pre_step:"))
+                .count(),
+            2
+        );
     }
 }

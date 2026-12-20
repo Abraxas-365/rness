@@ -553,7 +553,8 @@ mod tests {
         let outcome = input.on_key(&ctx, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(
             matches!(&outcome.actions[..], [Action::SubmitImages(text, images)] if text == "hello " && images.len() == 2),
-            "got: {:?}", outcome.actions
+            "got: {:?}",
+            outcome.actions
         );
 
         // Backspace deletes the last image placeholder atomically.
@@ -904,14 +905,39 @@ mod tests {
             model: &model,
             theme: &theme,
         };
-        let mut input = Input::with_candidates(vec![("retry".into(), "Command: retry the turn".into())]);
-        input.on_action(&ctx, "input:skills", &serde_json::json!([["retry", "a skill"], ["lint", "lints"]]));
-        input.on_action(&ctx, "input:skills", &serde_json::json!([["lint", "lints v2"]]));
+        let mut input =
+            Input::with_candidates(vec![("retry".into(), "Command: retry the turn".into())]);
+        input.on_action(
+            &ctx,
+            "input:skills",
+            &serde_json::json!([["retry", "a skill"], ["lint", "lints"]]),
+        );
+        input.on_action(
+            &ctx,
+            "input:skills",
+            &serde_json::json!([["lint", "lints v2"]]),
+        );
         input.on_action(&ctx, "input:skills", &serde_json::json!([]));
-        assert_eq!(input.candidates, vec![("retry".to_string(), "Command: retry the turn".to_string())]);
-        input.on_action(&ctx, "input:skills", &serde_json::json!([["lint", "lints"]]));
-        input.on_action(&ctx, "input:skills", &serde_json::json!([["lint", "lints"]]));
-        assert_eq!(input.candidates.len(), 3, "repeated sends don't duplicate: {:?}", input.candidates);
+        assert_eq!(
+            input.candidates,
+            vec![("retry".to_string(), "Command: retry the turn".to_string())]
+        );
+        input.on_action(
+            &ctx,
+            "input:skills",
+            &serde_json::json!([["lint", "lints"]]),
+        );
+        input.on_action(
+            &ctx,
+            "input:skills",
+            &serde_json::json!([["lint", "lints"]]),
+        );
+        assert_eq!(
+            input.candidates.len(),
+            3,
+            "repeated sends don't duplicate: {:?}",
+            input.candidates
+        );
     }
 
     #[test]
@@ -1069,7 +1095,9 @@ impl Component for Input {
                 self.editor.clear_images();
             }
             self.image_session = Some(ctx.model.session.clone());
-            if let Ok(image) = serde_json::from_value::<rness_protocol::events::ImageRef>(payload.clone()) {
+            if let Ok(image) =
+                serde_json::from_value::<rness_protocol::events::ImageRef>(payload.clone())
+            {
                 let id = image.id.clone();
                 self.images.push(image);
                 self.selected_image = self.images.len() - 1;
@@ -1140,8 +1168,7 @@ impl Component for Input {
             if let Some(text) = payload["text"].as_str() {
                 // Preserve existing images: re-insert their placeholders
                 // after replacing the editor text.
-                let saved_images: Vec<String> =
-                    self.images.iter().map(|i| i.id.clone()).collect();
+                let saved_images: Vec<String> = self.images.iter().map(|i| i.id.clone()).collect();
                 self.editor = Editor::new();
                 self.editor.insert_str(text);
                 for id in &saved_images {
@@ -1617,12 +1644,14 @@ impl Input {
     fn sync_images(&mut self) {
         let editor_ids = self.editor.image_ids();
         let before = self.images.len();
-        self.images.retain(|img| editor_ids.contains(&img.id.as_str()));
+        self.images
+            .retain(|img| editor_ids.contains(&img.id.as_str()));
         if self.images.len() < before {
             // Clean up thumbnails for removed images.
             let remaining: std::collections::HashSet<&str> =
                 self.images.iter().map(|i| i.id.as_str()).collect();
-            self.thumbnails.retain(|id, _| remaining.contains(id.as_str()));
+            self.thumbnails
+                .retain(|id, _| remaining.contains(id.as_str()));
             if self.images.is_empty() {
                 self.image_preview = false;
             }

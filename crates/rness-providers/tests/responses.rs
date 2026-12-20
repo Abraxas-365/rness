@@ -149,13 +149,22 @@ async fn cached_and_written_tokens_are_subtracted_from_input_not_added() {
     Mock::given(method("POST"))
         .and(path("/codex/responses"))
         .respond_with(sse(&[
-            ("response.output_text.delta", json!({"item_id": "msg_1", "delta": "hello"})),
-            ("response.output_item.done", json!({"item": {"type": "message", "role": "assistant", "content": [
-                {"type": "output_text", "text": "hello"},
-            ]}})),
-            ("response.completed", json!({"response": {"status": "completed", "output": [],
+            (
+                "response.output_text.delta",
+                json!({"item_id": "msg_1", "delta": "hello"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({"item": {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "hello"},
+                ]}}),
+            ),
+            (
+                "response.completed",
+                json!({"response": {"status": "completed", "output": [],
                 "usage": {"input_tokens": 1000, "output_tokens": 5,
-                    "input_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 50}}}})),
+                    "input_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 50}}}}),
+            ),
         ]))
         .expect(1)
         .mount(&server)

@@ -212,7 +212,10 @@ fn catalog_fingerprint_tracks_add_edit_and_remove() {
     let dir = tempfile::tempdir().unwrap();
     // Root does not exist yet: empty, and appears later.
     let root = dir.path().join("skills");
-    let roots = vec![SkillRoot { path: root.clone(), rank: 0 }];
+    let roots = vec![SkillRoot {
+        path: root.clone(),
+        rank: 0,
+    }];
     let empty = catalog_fingerprint(&roots);
     assert!(empty.is_empty());
 
@@ -243,9 +246,17 @@ fn workspace_rebinding_refreshes_the_advertised_catalog() {
     let skills = dir.path().join(".rness/skills");
     let tool = SkillTool::new(rness_tools::skills::default_roots(dir.path()));
     assert!(!tool.description().contains("fresh-skill"));
-    write_skill(&skills, "fresh.md", "fresh-skill", "added mid-session", "body");
+    write_skill(
+        &skills,
+        "fresh.md",
+        "fresh-skill",
+        "added mid-session",
+        "body",
+    );
     let bound = tool.for_workspace(&"s".into(), dir.path()).unwrap();
-    assert!(bound.description().contains("- fresh-skill: added mid-session"));
+    assert!(bound
+        .description()
+        .contains("- fresh-skill: added mid-session"));
     std::fs::remove_file(skills.join("fresh.md")).unwrap();
     let bound = tool.for_workspace(&"s".into(), dir.path()).unwrap();
     assert!(!bound.description().contains("fresh-skill"));

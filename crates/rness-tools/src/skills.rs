@@ -218,7 +218,9 @@ pub fn load(roots: &[SkillRoot], name: &str) -> Option<(Skill, String)> {
 /// return the same catalog, so a host can poll this and re-discover only
 /// on change — adds, edits (incl. atomic-rename saves), deletes, and roots
 /// appearing or vanishing all show up.
-pub fn catalog_fingerprint(roots: &[SkillRoot]) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
+pub fn catalog_fingerprint(
+    roots: &[SkillRoot],
+) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
     let mut entries = Vec::new();
     for root in roots {
         let Ok(dir) = std::fs::read_dir(&root.path) else {
@@ -315,7 +317,11 @@ impl SkillTool {
                 description.push_str(&format!("- {}: {}\n", s.name, d));
             }
         }
-        Self { roots, custom, description }
+        Self {
+            roots,
+            custom,
+            description,
+        }
     }
 }
 

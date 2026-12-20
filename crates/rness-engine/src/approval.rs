@@ -128,7 +128,12 @@ impl Approvals {
     /// explicit deny rule still reject without prompting (dsh: `ask`
     /// routes to the approval service, which applies session policy).
     pub async fn ask(&self, request: &ApprovalRequest) -> Decision {
-        let denied = self.rules.read().expect("rules lock").get(&request.tool).copied()
+        let denied = self
+            .rules
+            .read()
+            .expect("rules lock")
+            .get(&request.tool)
+            .copied()
             == Some(ToolPolicy::Deny);
         let policy = match self.policy() {
             _ if denied => Policy::Never,

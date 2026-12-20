@@ -526,12 +526,18 @@ async fn run_code_program_results_are_spilled() {
                     args: json!({"code":"local s = '' for i = 1, 3 do s = s .. tools.call('Page', {}).output end return s"}),
                 }]
             } else {
-                vec![ContentPart::Text { text: "done".into() }]
+                vec![ContentPart::Text {
+                    text: "done".into(),
+                }]
             };
             rness_engine::turn::provider::StepOutcome::Committed(AssistantMessage {
                 model: "test".into(),
                 content,
-                stop: if step == 0 { StopReason::ToolUse } else { StopReason::EndTurn },
+                stop: if step == 0 {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                },
                 usage: Usage::default(),
                 estimated_input: 0,
                 chunks: vec![],
@@ -547,12 +553,23 @@ async fn run_code_program_results_are_spilled() {
     tools.register(Arc::new(Page));
     tools.set_spill_root(spill.path().to_path_buf());
     let config = rness_engine::turn::TurnConfig {
-        tool_exposure: Exposure { mode: Mode::Both, deferred: vec![] },
+        tool_exposure: Exposure {
+            mode: Mode::Both,
+            deferred: vec![],
+        },
         ..Default::default()
     };
     rness_engine::turn::run_turn(
-        &store, &mut log, &Script(0.into()), &tools, &config,
-        &CancellationToken::new(), &mut || vec![], 1, &|_| {}, None,
+        &store,
+        &mut log,
+        &Script(0.into()),
+        &tools,
+        &config,
+        &CancellationToken::new(),
+        &mut || vec![],
+        1,
+        &|_| {},
+        None,
     )
     .await
     .unwrap();
@@ -567,8 +584,19 @@ async fn run_code_program_results_are_spilled() {
         })
         .unwrap();
     assert!(!result.is_error, "{}", result.output);
-    assert!(result.output.len() < 8 * 1024, "program result inline: {} bytes", result.output.len());
-    assert!(result.output.contains("Omitted"), "{}", &result.output[..200.min(result.output.len())]);
-    let file = spill.path().join(session.as_str()).join("spill/prog-run_code.txt");
+    assert!(
+        result.output.len() < 8 * 1024,
+        "program result inline: {} bytes",
+        result.output.len()
+    );
+    assert!(
+        result.output.contains("Omitted"),
+        "{}",
+        &result.output[..200.min(result.output.len())]
+    );
+    let file = spill
+        .path()
+        .join(session.as_str())
+        .join("spill/prog-run_code.txt");
     assert!(std::fs::read_to_string(&file).unwrap().len() >= 90 * 1024);
 }
