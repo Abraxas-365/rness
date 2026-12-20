@@ -10,6 +10,16 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 class InstallerTests(unittest.TestCase):
+    def test_lockfile_is_committed_for_locked_builds(self):
+        # install.sh builds with --locked; GitHub archives and clones only
+        # contain tracked files, so an untracked Cargo.lock breaks every install.
+        self.assertIn("--locked", (REPO / "install.sh").read_text())
+        result = subprocess.run(["git", "-C", str(REPO), "ls-files", "--error-unmatch", "Cargo.lock"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, "Cargo.lock must be tracked by git")
+        ignored = subprocess.run(["git", "-C", str(REPO), "check-ignore", "-q", "--no-index", "Cargo.lock"])
+        self.assertNotEqual(ignored.returncode, 0, "Cargo.lock must not be gitignored")
+
     def test_experimental_prebuilt_requires_matching_opt_in(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
