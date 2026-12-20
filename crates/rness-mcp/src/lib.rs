@@ -44,6 +44,8 @@ pub enum McpError {
     Rpc { server: String, message: String },
     #[error("mcp '{server}': connection closed")]
     Closed { server: String },
+    #[error("mcp '{server}': HTTP session expired (server answered 404)")]
+    SessionExpired { server: String },
 }
 
 /// How to reach one MCP server: a child process speaking stdio.
@@ -124,6 +126,33 @@ fn valid_server_name(name: &str) -> bool {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Version offered in `initialize`. Servers may answer with any version in
+/// [`SUPPORTED_PROTOCOL_VERSIONS`]; anything else fails the handshake.
+/// 2025-11-25 is accepted (its additions are capability-gated and we declare
+/// none) but not offered: its SSE polling relies on stream resumption, which
+/// is opt-in here.
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+pub(crate) fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": { "name": "rness", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+/// Reply to a server-initiated request: `ping` is answered, everything else
+/// (sampling, elicitation, roots...) is refused since no capability is offered.
+pub(crate) fn server_request_reply(id: &Value, method: &Value) -> Value {
+    if method == "ping" {
+        json!({"jsonrpc":"2.0", "id":id, "result":{}})
+    } else {
+        json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"Method not supported"}})
+    }
+}
 
 struct PendingRequest {
     pending: Pending,
@@ -224,6 +253,8 @@ pub struct McpConnection {
     http_reader: Mutex<Option<tokio::task::AbortHandle>>,
     cancel: tokio_util::sync::CancellationToken,
     sync: tokio::sync::Mutex<()>,
+    /// Serializes HTTP session re-initialization (never held across `sync`).
+    reinit: tokio::sync::Mutex<()>,
     changed: Arc<tokio::sync::Notify>,
     deferred: AtomicBool,
 }
@@ -274,6 +305,9 @@ impl McpConnection {
         let reader_changed = changed.clone();
         let route = Arc::clone(&pending);
         let server_name = spec.name.clone();
+        // Server requests are answered through the connection, set once built.
+        let replier: Arc<std::sync::OnceLock<std::sync::Weak<Self>>> = Arc::default();
+        let reader_replier = replier.clone();
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout);
             while let Ok(Some(line)) = read_frame(&mut lines).await {
@@ -281,8 +315,22 @@ impl McpConnection {
                     tracing::warn!(server = %server_name, "mcp: invalid JSON; closing connection");
                     break;
                 };
-                if msg["method"] == "notifications/tools/list_changed" {
-                    reader_changed.notify_one();
+                // Requests and notifications carry a method; only responses are
+                // routed to pending calls (a server request may reuse our ids).
+                if let Some(method) = msg.get("method") {
+                    if let Some(id) = msg.get("id") {
+                        let reply = server_request_reply(id, method);
+                        let conn = reader_replier.get().and_then(std::sync::Weak::upgrade);
+                        // Off the reader task: a blocked write must not stop draining stdout.
+                        if let Some(conn) = conn {
+                            tokio::spawn(async move {
+                                let _ =
+                                    tokio::time::timeout(conn.timeout, conn.send_raw(&reply)).await;
+                            });
+                        }
+                    } else if method == "notifications/tools/list_changed" {
+                        reader_changed.notify_one();
+                    }
                     continue;
                 }
                 let Some(id) = msg["id"].as_u64() else {
@@ -326,18 +374,19 @@ impl McpConnection {
             http_reader: Default::default(),
             cancel: Default::default(),
             sync: tokio::sync::Mutex::new(()),
+            reinit: Default::default(),
         });
+        let _ = replier.set(Arc::downgrade(&conn));
 
         // MCP handshake: initialize → initialized notification.
-        conn.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "rness", "version": env!("CARGO_PKG_VERSION") },
-            }),
-        )
-        .await?;
+        let result = conn.request("initialize", initialize_params()).await?;
+        let version = result["protocolVersion"].as_str().unwrap_or("");
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
+            return Err(McpError::Protocol {
+                server: conn.server.clone(),
+                message: format!("unsupported MCP protocol version {version:?}"),
+            });
+        }
         conn.notify("notifications/initialized", json!({})).await?;
         Ok(conn)
     }
@@ -362,12 +411,16 @@ impl McpConnection {
             http_reader: Default::default(),
             cancel: Default::default(),
             sync: Default::default(),
+            reinit: Default::default(),
             changed: Default::default(),
             deferred: AtomicBool::new(false),
         });
-        let result = match conn.request("initialize", json!({"protocolVersion":"2025-03-26", "capabilities":{}, "clientInfo":{"name":"rness", "version":env!("CARGO_PKG_VERSION")}})).await {
+        let result = match conn.request("initialize", initialize_params()).await {
             Ok(result) => result,
-            Err(error) => { transport.close().await; return Err(error); },
+            Err(error) => {
+                transport.close().await;
+                return Err(error);
+            }
         };
         if let Err(error) = transport.set_version(result["protocolVersion"].as_str().unwrap_or(""))
         {
@@ -465,6 +518,52 @@ impl McpConnection {
             .await
     }
 
+    /// One HTTP POST bounded by the connection timeout and its cancellation.
+    async fn http_post(
+        &self,
+        http: &http::HttpTransport,
+        payload: &Value,
+    ) -> Result<Option<Value>, McpError> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(McpError::Closed { server: self.server.clone() }),
+            result = tokio::time::timeout(self.timeout, http.post(payload, &self.changed)) => result
+                .unwrap_or_else(|_| Err(McpError::Timeout { server: self.server.clone(), timeout_ms: self.timeout.as_millis() as u64 })),
+        }
+    }
+
+    /// Start a fresh HTTP session after the server expired `stale`. Concurrent
+    /// requests that hit the same 404 re-initialize once; later ones reuse it.
+    async fn reinitialize_http(
+        &self,
+        http: &http::HttpTransport,
+        stale: Option<String>,
+    ) -> Result<(), McpError> {
+        let _guard = self.reinit.lock().await;
+        if http.session_id() != stale {
+            return Ok(());
+        }
+        tracing::info!(server = %self.server, "MCP HTTP session expired; re-initializing");
+        http.reset_session();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let init =
+            json!({"jsonrpc":"2.0", "id":id, "method":"initialize", "params":initialize_params()});
+        let result = self
+            .http_post(http, &init)
+            .await?
+            .ok_or_else(|| McpError::Protocol {
+                server: self.server.clone(),
+                message: "missing HTTP response".into(),
+            })?;
+        http.set_version(result["protocolVersion"].as_str().unwrap_or(""))?;
+        let initialized =
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized", "params":{}});
+        self.http_post(http, &initialized).await?;
+        // The new session may expose a different catalog.
+        self.changed.notify_one();
+        Ok(())
+    }
+
     /// One JSON-RPC request with the connection's timeout.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
         if self.closed.load(Ordering::Acquire) {
@@ -489,13 +588,16 @@ impl McpConnection {
         }
         if let Some(http) = &self.http {
             let payload = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
-            let work = http.post(&payload, &self.changed);
-            let result = tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => return Err(McpError::Closed { server: self.server.clone() }),
-                result = tokio::time::timeout(self.timeout, work) => result
-                    .unwrap_or_else(|_| Err(McpError::Timeout { server:self.server.clone(), timeout_ms:self.timeout.as_millis() as u64 })),
-            };
+            let stale = http.session_id();
+            let mut result = self.http_post(http, &payload).await;
+            if matches!(result, Err(McpError::SessionExpired { .. })) {
+                // Not processed by the server (spec), so one retry on a fresh
+                // session is not a replay of a side effect.
+                result = match self.reinitialize_http(http, stale).await {
+                    Ok(()) => self.http_post(http, &payload).await,
+                    Err(error) => Err(error),
+                };
+            }
             if result
                 .as_ref()
                 .is_err_and(|error| !matches!(error, McpError::Rpc { .. }))
@@ -833,7 +935,11 @@ impl Tool for McpTool {
             .map(|blocks| {
                 blocks
                     .iter()
-                    .filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str().unwrap_or("")))
+                    .filter(|b| b["type"] != "image")
+                    .map(|b| match b["type"].as_str() {
+                        Some("text") => b["text"].as_str().unwrap_or("").to_owned(),
+                        other => describe_block(b, other),
+                    })
                     .collect::<Vec<_>>()
                     .join("\n")
             })
@@ -853,6 +959,48 @@ impl Tool for McpTool {
         } else {
             Ok(text)
         }
+    }
+}
+
+/// Text stand-in for content blocks rness cannot forward natively: the model
+/// still sees what the server returned instead of the whole call failing.
+/// Embedded text resources are inlined (the registry spills oversized
+/// results); binary payloads are described, never inlined.
+fn describe_block(block: &Value, kind: Option<&str>) -> String {
+    let field = |value: &Value, key: &str| value[key].as_str().map(str::to_owned);
+    let attrs = |value: &Value| {
+        ["uri", "name", "title", "mimeType", "description"]
+            .iter()
+            .filter_map(|key| field(value, key).map(|v| format!("{key}={v}")))
+            .chain(value["size"].as_u64().map(|size| format!("size={size}")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // Approximate decoded size of a base64 payload.
+    let blob_bytes = |data: &str| data.len() / 4 * 3;
+    match kind {
+        Some("resource_link") => format!("[MCP resource link: {}]", attrs(block)),
+        Some("resource") => {
+            let resource = &block["resource"];
+            match (resource["text"].as_str(), resource["blob"].as_str()) {
+                (Some(text), _) => format!("[MCP resource: {}]\n{text}", attrs(resource)),
+                (None, Some(blob)) => format!(
+                    "[MCP binary resource omitted: {} (~{} bytes)]",
+                    attrs(resource),
+                    blob_bytes(blob)
+                ),
+                (None, None) => format!("[MCP resource: {}]", attrs(resource)),
+            }
+        }
+        Some("audio") => format!(
+            "[MCP audio omitted: mimeType={} (~{} bytes); audio is not forwarded to the model]",
+            field(block, "mimeType").unwrap_or_else(|| "unknown".into()),
+            block["data"].as_str().map_or(0, blob_bytes)
+        ),
+        other => format!(
+            "[MCP content of unsupported type {:?} omitted]",
+            other.unwrap_or("<missing>")
+        ),
     }
 }
 
@@ -908,7 +1056,9 @@ fn decode_content(
                 let attachment = store.admit_for_session(session, &data, mime)?;
                 content.push(ToolResultContentPart::Image { attachment });
             }
-            other => return Err(format!("unsupported MCP content type: {other:?}")),
+            other => content.push(ToolResultContentPart::Text {
+                text: describe_block(block, other),
+            }),
         }
     }
     if cancel.is_cancelled() {
@@ -951,6 +1101,51 @@ mod tests {
         assert!(decode_content(result, Some(&store), "session", &cancel)
             .unwrap_err()
             .contains("cancelled"));
+    }
+
+    #[test]
+    fn non_native_content_becomes_text_instead_of_failing_the_call() {
+        use rness_protocol::events::ToolResultContentPart;
+        let result = json!({"content":[
+            {"type":"text","text":"found 2"},
+            {"type":"resource_link","uri":"file:///a.md","name":"a.md","mimeType":"text/markdown"},
+            {"type":"resource","resource":{"uri":"mem://note","mimeType":"text/plain","text":"inline body"}},
+            {"type":"resource","resource":{"uri":"mem://bin","mimeType":"application/pdf","blob":"AAAAAAAA"}},
+            {"type":"audio","mimeType":"audio/wav","data":"AAAA"},
+            {"type":"hologram"}
+        ]});
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (parts, _, error) = decode_content(result, None, "session", &cancel).unwrap();
+        assert!(!error);
+        let texts: Vec<&str> = parts
+            .iter()
+            .map(|part| match part {
+                ToolResultContentPart::Text { text } => text.as_str(),
+                _ => panic!("only text expected"),
+            })
+            .collect();
+        assert_eq!(texts[0], "found 2");
+        assert_eq!(
+            texts[1],
+            "[MCP resource link: uri=file:///a.md name=a.md mimeType=text/markdown]"
+        );
+        assert_eq!(
+            texts[2],
+            "[MCP resource: uri=mem://note mimeType=text/plain]\ninline body"
+        );
+        assert!(texts[3].starts_with("[MCP binary resource omitted: uri=mem://bin"));
+        assert!(!texts[3].contains("AAAA"), "blob must not be inlined");
+        assert!(texts[4].starts_with("[MCP audio omitted: mimeType=audio/wav"));
+        assert!(texts[5].contains("\"hologram\""));
+    }
+
+    #[test]
+    fn server_requests_get_ping_or_method_not_found() {
+        let ping = server_request_reply(&json!(7), &json!("ping"));
+        assert_eq!(ping, json!({"jsonrpc":"2.0","id":7,"result":{}}));
+        let other = server_request_reply(&json!("x"), &json!("sampling/createMessage"));
+        assert_eq!(other["error"]["code"], -32601);
+        assert_eq!(other["id"], "x");
     }
 
     #[test]

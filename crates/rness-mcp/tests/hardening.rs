@@ -15,6 +15,7 @@ for line in sys.stdin:
     if method == 'huge':
         sys.stdout.write('x' * (17 * 1024 * 1024)); sys.stdout.flush(); continue
     result = {}
+    if method == 'initialize': result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {'listChanged': True}}}
     if method == 'tools/list': result = {'tools':[{'name':'echo' + str(version), 'inputSchema':{'type':'object'}}]}
     if method == 'environment': result = dict(os.environ)
     if method == 'change':

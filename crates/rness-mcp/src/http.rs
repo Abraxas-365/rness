@@ -207,11 +207,19 @@ impl HttpTransport {
         request
     }
     pub fn set_version(&self, version: &str) -> Result<(), McpError> {
-        if !["2024-11-05", "2025-03-26", "2025-06-18"].contains(&version) {
-            return Err(self.error("unsupported MCP protocol version"));
+        if !crate::SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
+            return Err(self.error(format!("unsupported MCP protocol version {version:?}")));
         }
         *self.version.lock().unwrap() = Some(version.into());
         Ok(())
+    }
+    pub(crate) fn session_id(&self) -> Option<String> {
+        self.session.lock().unwrap().clone()
+    }
+    /// Forget the expired session so the next `initialize` starts a new one.
+    pub(crate) fn reset_session(&self) {
+        *self.session.lock().unwrap() = None;
+        *self.version.lock().unwrap() = None;
     }
     async fn server_message(
         &self,
@@ -228,11 +236,7 @@ impl HttpTransport {
             return Err(self.error("invalid MCP method"));
         }
         if let Some(id) = msg.get("id") {
-            let reply = if method == "ping" {
-                serde_json::json!({"jsonrpc":"2.0", "id":id, "result":{}})
-            } else {
-                serde_json::json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"Method not supported"}})
-            };
+            let reply = crate::server_request_reply(id, method);
             let accepted = self
                 .request(reqwest::Method::POST)
                 .timeout(self.spec.timeout)
@@ -353,6 +357,7 @@ impl HttpTransport {
         if body.len() > MAX_FRAME_BYTES {
             return Err(self.error("outgoing MCP frame exceeds 16 MiB"));
         }
+        let sent_session = self.session.lock().unwrap().is_some();
         let response = self
             .request(reqwest::Method::POST)
             .timeout(self.spec.timeout)
@@ -364,6 +369,16 @@ impl HttpTransport {
                 self.error("MCP HTTP request failed (outcome may be unknown; not replayed)")
             })?;
         if !response.status().is_success() {
+            // Spec: 404 to a request carrying a session ID means the server
+            // dropped the session and did NOT process the request.
+            if response.status() == reqwest::StatusCode::NOT_FOUND
+                && sent_session
+                && payload["method"] != "initialize"
+            {
+                return Err(McpError::SessionExpired {
+                    server: self.spec.name.clone(),
+                });
+            }
             return Err(self.error(format!("MCP HTTP status {}", response.status().as_u16())));
         }
         if payload["method"] == "initialize" {
