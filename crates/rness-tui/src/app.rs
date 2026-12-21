@@ -105,6 +105,27 @@ pub struct LiveStep {
     pub running_tools: Vec<(ToolCallId, String)>,
 }
 
+/// Input the engine accepted while a turn was running and has not committed
+/// yet (a queued followup or a steer). Shown below the conversation until
+/// the matching durable `user/message` arrives, so it is never drawn at a
+/// position it will not occupy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingInput {
+    pub intent: UserIntent,
+    pub content: Vec<ContentPart>,
+    /// Last projected event id at submission (ids sort by time): the commit
+    /// of this input comes after it, an identical earlier message does not.
+    after: Option<String>,
+}
+
+impl PendingInput {
+    fn matches(&self, id: &str, content: &[ContentPart]) -> bool {
+        // Input resolution (skills) may append parts; what was typed stays
+        // a prefix of the committed content.
+        content.starts_with(&self.content) && self.after.as_deref().is_none_or(|after| id > after)
+    }
+}
+
 pub struct CompactionStatus {
     pub events: usize,
     pub estimated_tokens: u64,
@@ -134,6 +155,8 @@ pub struct Model {
     pub live_assistant_id: Option<usize>,
 
     pub live: Option<LiveStep>,
+    /// Accepted while busy, not yet durable (see [`PendingInput`]).
+    pub pending: Vec<PendingInput>,
     pub compaction: Option<CompactionStatus>,
     pub busy: bool,
     pub model_name: String,
@@ -181,6 +204,7 @@ impl Model {
             live_assistant_id: None,
 
             live: None,
+            pending: Vec::new(),
             compaction: None,
             busy: false,
             model_name,
@@ -300,6 +324,16 @@ impl Model {
         }
     }
 
+    /// Show input the engine queued while busy below the conversation until
+    /// its `user/message` is projected.
+    pub fn push_pending(&mut self, intent: UserIntent, content: Vec<ContentPart>) {
+        self.pending.push(PendingInput {
+            intent,
+            content,
+            after: self.projected_tail.clone(),
+        });
+    }
+
     fn remember_projection(&mut self, history: &History) {
         self.projected_session = Some(history.session.clone());
         self.projected_events = history.envelopes.len();
@@ -335,10 +369,24 @@ impl Model {
                     self.profile_name = config.profile.clone();
                     self.agent_name = config.agent.as_ref().map(|agent| agent.name.clone());
                 }
-                SessionEvent::UserMessage(m) => self.entries.push(Entry::User {
-                    content: m.content.clone(),
-                    source: m.source.clone(),
-                }),
+                SessionEvent::UserMessage(m) => {
+                    // The commit of input shown as pending: drop the
+                    // placeholder (late steers commit as followups, so
+                    // match on content, never on an earlier message).
+                    if m.source.is_none() && m.intent != UserIntent::Inject {
+                        if let Some(i) = self
+                            .pending
+                            .iter()
+                            .position(|p| p.matches(env.id.as_str(), &m.content))
+                        {
+                            self.pending.remove(i);
+                        }
+                    }
+                    self.entries.push(Entry::User {
+                        content: m.content.clone(),
+                        source: m.source.clone(),
+                    })
+                }
                 SessionEvent::TurnStarted { .. } => *failed_attempts = 0,
                 SessionEvent::TurnEnded {
                     outcome: rness_protocol::events::TurnOutcome::Failed,
@@ -656,6 +704,21 @@ impl App {
             quit_armed: None,
             terminal_title: false,
             stderr_sink: None,
+        }
+    }
+
+    /// Show an accepted submission. Idle: the engine committed it already, so
+    /// it joins the conversation. Busy: the engine queued it (followup) or
+    /// holds it for the next step (steer); it stays pending below the
+    /// conversation until its `user/message` is projected at its real place.
+    fn show_submitted(&mut self, intent: UserIntent, content: Vec<ContentPart>) {
+        if self.model.busy || self.model.live.is_some() {
+            self.model.push_pending(intent, content);
+        } else {
+            self.model.entries.push(Entry::User {
+                content,
+                source: None,
+            });
         }
     }
 
@@ -1379,10 +1442,7 @@ impl App {
                     content: content.clone(),
                 }) {
                     Ok(None) => {
-                        self.model.entries.push(Entry::User {
-                            content,
-                            source: None,
-                        });
+                        self.show_submitted(intent, content);
                         self.apply(Action::Custom(
                             "input:images-submitted".into(),
                             serde_json::Value::Null,
@@ -1494,10 +1554,7 @@ impl App {
                     intent,
                     content: content.clone(),
                 }) {
-                    Ok(None) => self.model.entries.push(Entry::User {
-                        content,
-                        source: None,
-                    }),
+                    Ok(None) => self.show_submitted(intent, content),
                     Ok(Some(message)) => self.model.entries.push(Entry::Notice(message)),
                     Err(error) => self.model.entries.push(Entry::Notice(error)),
                 }
@@ -2659,6 +2716,84 @@ mod tests {
         );
         app.apply(Action::Submit("/hello world".into()));
         assert_eq!(app.model.entries, vec![Entry::Notice("hello world".into())]);
+    }
+
+    #[test]
+    fn busy_submission_stays_pending_until_committed() {
+        struct Backend(std::sync::Mutex<History>);
+        impl super::Backend for Backend {
+            fn request(&self, _: ClientRequest) {}
+            fn history(&self, _: &SessionId) -> History {
+                self.0.lock().unwrap().clone()
+            }
+        }
+        let text = |t: &str| vec![ContentPart::Text { text: t.into() }];
+        let user = |id: &str, t: &str, intent| {
+            let mut e = env(SessionEvent::UserMessage(UserMessage {
+                intent,
+                content: text(t),
+                source: None,
+            }));
+            std::sync::Arc::make_mut(&mut e).id = id.into();
+            e
+        };
+        let mut history = prior_history("s");
+        for (i, e) in history.envelopes.iter_mut().enumerate() {
+            std::sync::Arc::make_mut(e).id = format!("01A{i}");
+        }
+        // An identical earlier prompt must not clear the pending copy.
+        history
+            .envelopes
+            .push(user("01B0", "again", UserIntent::Followup));
+        let backend = Arc::new(Backend(std::sync::Mutex::new(history.clone())));
+        let mut app = App::new(
+            Model::new("s".into(), "m".into()),
+            Slots::default(),
+            backend.clone(),
+        );
+        app.reconcile();
+        let durable = app.model.entries.len();
+        app.model.busy = true;
+        app.apply(Action::Steer("again".into()));
+        app.apply(Action::Submit("later".into()));
+        assert_eq!(app.model.entries.len(), durable, "not drawn in the log yet");
+        assert_eq!(
+            app.model
+                .pending
+                .iter()
+                .map(|p| p.intent)
+                .collect::<Vec<_>>(),
+            [UserIntent::Steer, UserIntent::Followup]
+        );
+        app.reconcile();
+        assert_eq!(app.model.pending.len(), 2);
+
+        // The steer lands at the next step boundary.
+        history
+            .envelopes
+            .push(user("01C0", "again", UserIntent::Steer));
+        *backend.0.lock().unwrap() = history.clone();
+        app.reconcile();
+        assert_eq!(app.model.pending.len(), 1);
+        assert_eq!(app.model.pending[0].content, text("later"));
+        assert_eq!(app.model.entries.len(), durable + 1);
+
+        // The queued followup commits after the turn, as its own prompt.
+        history
+            .envelopes
+            .push(user("01D0", "later", UserIntent::Followup));
+        *backend.0.lock().unwrap() = history;
+        app.reconcile();
+        assert!(app.model.pending.is_empty());
+        assert_eq!(app.model.entries.len(), durable + 2);
+
+        // Idle: committed at once, drawn in the conversation directly.
+        app.model.busy = false;
+        app.apply(Action::Submit("now".into()));
+        assert!(app.model.pending.is_empty());
+        assert!(
+            matches!(app.model.entries.last(), Some(Entry::User { content, .. }) if *content == text("now"))
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use rness_protocol::events::ContentPart;
+use rness_protocol::events::{ContentPart, UserIntent};
 
 use crate::app::Entry;
 use crate::component::{Component, Ctx};
@@ -2661,6 +2661,60 @@ impl Component for Chat {
             }
         }
 
+        // Input accepted while busy, not committed yet: below everything,
+        // since that is where it will land, labelled with its delivery.
+        for pending in &ctx.model.pending {
+            let state = match pending.intent {
+                UserIntent::Steer => "steer · next step",
+                _ => "queued · after this turn",
+            };
+            let mut body: Vec<Line<'static>> = Vec::new();
+            for part in &pending.content {
+                match part {
+                    ContentPart::Text { text } => {
+                        body.extend(text.lines().map(|s| Line::raw(sanitize(s))))
+                    }
+                    ContentPart::Image { attachment } => body.push(Line::raw(format!(
+                        "[Image · {} × {} · {} bytes]",
+                        attachment.width, attachment.height, attachment.bytes
+                    ))),
+                    _ => {}
+                }
+            }
+            if configured {
+                let defaults = serde_json::json!({"marker":{"text":">","mode":"first_line","style":"user_prefix"}});
+                let mut options = merge_options(
+                    &merge_options(&defaults, &self.config["message"]),
+                    &self.config["user"],
+                );
+                let label = options["label"]["text"]
+                    .as_str()
+                    .unwrap_or("You")
+                    .to_owned();
+                options["label"] =
+                    serde_json::json!({"text": format!("{label} ({state})"), "style": "dim"});
+                lines.push(Line::default());
+                lines.extend(panel(
+                    message_rows(body, &options, width),
+                    &options,
+                    width,
+                    theme,
+                    background.patch(theme.dim),
+                ));
+            } else {
+                lines.push(Line::default());
+                lines.push(Line::styled(format!("({state})"), theme.dim));
+                for (i, line) in body.into_iter().enumerate() {
+                    let mut spans = vec![Span::styled(
+                        if i == 0 { "> " } else { "  " }.to_string(),
+                        theme.dim,
+                    )];
+                    spans.extend(line.spans);
+                    lines.push(Line::from(spans).style(theme.dim));
+                }
+            }
+        }
+
         self.total_rows = durable_rows + lines.len();
         self.viewport_height = usize::from(area.height);
         let height = self.viewport_height;
@@ -4088,6 +4142,70 @@ mod tests {
             &mut after,
         );
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn pending_input_renders_below_live_step_with_its_delivery() {
+        use super::*;
+        use crate::app::{LiveStep, Model};
+        use crate::theme::Theme;
+        let mut model = Model::new("pending".into(), "fake".into());
+        model.busy = true;
+        model.live = Some(LiveStep {
+            text: "working on it".into(),
+            ..Default::default()
+        });
+        model.push_pending(
+            UserIntent::Steer,
+            vec![ContentPart::Text {
+                text: "also check X".into(),
+            }],
+        );
+        model.push_pending(
+            UserIntent::Followup,
+            vec![ContentPart::Text {
+                text: "then Y".into(),
+            }],
+        );
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 60, 20);
+        for config in [
+            serde_json::json!({}),
+            serde_json::json!({"user": {"marker": false, "label": {"text": "You", "style": "user_prefix"}}}),
+        ] {
+            let mut chat = Chat {
+                config,
+                ..Default::default()
+            };
+            let mut buf = Buffer::empty(area);
+            chat.render(
+                &Ctx {
+                    model: &model,
+                    theme: &theme,
+                },
+                area,
+                &mut buf,
+            );
+            let rows: Vec<String> = (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect();
+            let find = |needle: &str| {
+                rows.iter()
+                    .position(|r| r.contains(needle))
+                    .unwrap_or_else(|| panic!("{needle:?} missing:\n{}", rows.join("\n")))
+            };
+            let live = find("working on it");
+            let steer = find("steer · next step");
+            let queued = find("queued · after this turn");
+            assert!(live < steer && steer < find("also check X"));
+            assert!(find("also check X") < queued && queued < find("then Y"));
+        }
     }
 
     #[test]
