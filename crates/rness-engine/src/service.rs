@@ -1550,6 +1550,38 @@ impl SessionService {
         )
     }
 
+    /// Deliver an event an MCP channel server pushed (`server` names it).
+    /// `Followup` queues behind a running turn; `Steer` joins it at the next
+    /// step boundary. Either starts a turn on an idle session. The text is
+    /// never run as a slash command or expanded into a skill.
+    pub fn send_channel(
+        &self,
+        session: &SessionId,
+        intent: UserIntent,
+        text: String,
+        server: String,
+    ) -> Result<Disposition, ServiceError> {
+        if !matches!(intent, UserIntent::Followup | UserIntent::Steer) {
+            return Err(ServiceError::InvalidConfig(
+                "a channel event is a followup or a steer".into(),
+            ));
+        }
+        if text.trim().is_empty() {
+            return Err(ServiceError::InvalidConfig(
+                "a channel event must be nonempty text".into(),
+            ));
+        }
+        self.send_or_retry_sourced(
+            session,
+            intent,
+            vec![ContentPart::Text { text }],
+            false,
+            Notice::None,
+            None,
+            Some(MessageSource::Channel { server }),
+        )
+    }
+
     /// Deliver a background completion at the next step, waking an idle owner.
     pub fn notify_job(
         &self,
@@ -1948,7 +1980,11 @@ impl SessionService {
         source: Option<rness_protocol::events::MessageSource>,
         wait: std::time::Duration,
     ) -> Result<Disposition, ServiceError> {
-        if notice == Notice::None && !matches!(source, Some(MessageSource::ExternalPrompt { .. })) {
+        let remote = matches!(
+            source,
+            Some(MessageSource::ExternalPrompt { .. } | MessageSource::Channel { .. })
+        );
+        if notice == Notice::None && !remote {
             if let [ContentPart::Text { text }] = content.as_slice() {
                 if let Some(command) = self.prepare_command(session, text)? {
                     return command.execute(self);
@@ -1964,7 +2000,11 @@ impl SessionService {
                 )));
             }
         }
-        let resolver = self.input_resolver.lock().unwrap().clone();
+        // Channel events are remote text: never expanded into skills.
+        let resolver = match source {
+            Some(MessageSource::Channel { .. }) => None,
+            _ => self.input_resolver.lock().unwrap().clone(),
+        };
         let content = match resolver {
             Some(resolve) => {
                 resolve(workspace.as_deref(), content).map_err(ServiceError::InvalidConfig)?

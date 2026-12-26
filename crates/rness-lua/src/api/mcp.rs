@@ -12,6 +12,7 @@
 //!     defer_tools = true,                 -- optional, default false
 //!     timeout_ms = 30000,                 -- optional, default 30s
 //!     background = true,                  -- optional, default false
+//!     channel = true,                     -- optional: accept channel events
 //!   } -> { "mcp__github__create_issue", ... }  (public tool names)
 //!
 //!   HTTP servers take `url` (+ optional `headers`, `sse`) and `auth`:
@@ -32,6 +33,18 @@
 //!     reconnects the server. No browser on this machine (SSH)? Use
 //!     `rness mcp login --manual <url>` in a terminal, then reconnect.)
 //!   rness.mcp.logout(name) -> true|false (forget and revoke tokens)
+//!   rness.mcp.notify(name, method, params?) -> true (send a client
+//!     notification, e.g. `notifications/claude/channel/permission`)
+//!
+//!   Channels (Claude Code's `claude/channel` extension): a server connected
+//!   with `channel = true` may push events into the session. Opt-in per
+//!   server: without the flag its channel notifications are dropped. On each
+//!   (re)initialize the hook `channel_ready` fires with
+//!   `{server, channel, permission, instructions?}` (`channel` = the server
+//!   declared `capabilities.experimental["claude/channel"]`). Each valid
+//!   `notifications/claude/channel` fires the hook `channel` with
+//!   `{server, content, meta}` (meta: string values under identifier keys;
+//!   others dropped). plugins/channels.lua delivers them to the session.
 //!
 //! Blocking on the VM actor (stalls Lua, never the engine) — same
 //! stance as rness.http and rness.subagents. Connections live across
@@ -75,6 +88,8 @@ pub struct ManagedConnection {
     server: Server,
     defer_tools: bool,
     policy: rness_mcp::reconnect::ReconnectPolicy,
+    /// Channel observer (`channel = true`), carried over reconnects.
+    sink: Option<rness_mcp::NotificationSink>,
     failure: Mutex<Option<Failure>>,
     /// Generation of the current reconnect supervisor: each `supervise`
     /// starts a fresh one (e.g. after a login) and older ones exit.
@@ -86,6 +101,121 @@ impl Drop for ManagedConnection {
     }
 }
 pub type McpConnections = Arc<Mutex<HashMap<String, Arc<ManagedConnection>>>>;
+
+/// Fires a Lua hook on the VM thread (fire-and-forget). Installed by the
+/// host before init.lua runs; without one, channel events are dropped.
+pub type HookSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+struct HookSinkSlot(HookSink);
+
+pub fn set_hook_sink(lua: &Lua, sink: HookSink) {
+    lua.set_app_data(HookSinkSlot(sink));
+}
+
+/// Largest channel event body accepted (bytes); longer content is cut.
+pub const MAX_CHANNEL_CONTENT: usize = 64 * 1024;
+const MAX_META_ENTRIES: usize = 32;
+/// Largest server `instructions` text passed on (bytes).
+pub const MAX_INSTRUCTIONS: usize = 8 * 1024;
+const MAX_META_VALUE: usize = 1024;
+
+/// Channel method names (Claude Code's extension, same wire names).
+pub const CHANNEL_CAPABILITY: &str = "claude/channel";
+pub const CHANNEL_PERMISSION_CAPABILITY: &str = "claude/channel/permission";
+pub const CHANNEL_NOTIFICATION: &str = "notifications/claude/channel";
+
+/// `meta` keys must be identifiers: ASCII letters, digits and underscores.
+fn meta_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn cut(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Validate one `notifications/claude/channel` params object into the
+/// `channel` hook payload. `None` = malformed (no string `content`).
+pub fn channel_event(server: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
+    let content = params.get("content")?.as_str()?;
+    if content.trim().is_empty() {
+        return None;
+    }
+    let mut meta = serde_json::Map::new();
+    if let Some(entries) = params.get("meta").and_then(serde_json::Value::as_object) {
+        for (key, value) in entries {
+            if meta.len() >= MAX_META_ENTRIES {
+                break;
+            }
+            // Keys that are not identifiers are dropped silently (spec).
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            if meta_key(key) {
+                meta.insert(key.clone(), cut(value, MAX_META_VALUE).into());
+            }
+        }
+    }
+    Some(serde_json::json!({
+        "server": server,
+        "content": cut(content, MAX_CHANNEL_CONTENT),
+        "meta": meta,
+    }))
+}
+
+/// The notification observer of a `channel = true` server.
+struct ChannelRelay {
+    server: String,
+    hooks: HookSink,
+    /// The latest initialize declared the channel capability.
+    channel: std::sync::atomic::AtomicBool,
+}
+
+impl rness_mcp::Notifications for ChannelRelay {
+    fn initialized(&self, init: &rness_mcp::ServerInit) {
+        let channel = init.experimental(CHANNEL_CAPABILITY);
+        self.channel
+            .store(channel, std::sync::atomic::Ordering::Release);
+        if !channel {
+            tracing::warn!(server = %self.server, "MCP server connected with channel = true but does not declare the claude/channel capability; its events are ignored");
+        }
+        let mut payload = serde_json::json!({
+            "server": self.server,
+            "channel": channel,
+            "permission": channel && init.experimental(CHANNEL_PERMISSION_CAPABILITY),
+        });
+        // Absent rather than JSON null (which reaches Lua as a userdata).
+        if let Some(text) = &init.instructions {
+            payload["instructions"] = cut(text, MAX_INSTRUCTIONS).into();
+        }
+        (self.hooks)("channel_ready", payload);
+    }
+
+    fn notification(&self, method: &str, params: &serde_json::Value) {
+        if method != CHANNEL_NOTIFICATION {
+            tracing::debug!(server = %self.server, method, "MCP notification ignored");
+            return;
+        }
+        if !self.channel.load(std::sync::atomic::Ordering::Acquire) {
+            tracing::debug!(server = %self.server, "channel event from a server without the capability dropped");
+            return;
+        }
+        match channel_event(&self.server, params) {
+            Some(payload) => (self.hooks)("channel", payload),
+            None => {
+                tracing::warn!(server = %self.server, "malformed channel event dropped (content must be a nonempty string)")
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 enum Server {
@@ -107,6 +237,7 @@ impl ManagedConnection {
         server: Server,
         defer_tools: bool,
         policy: rness_mcp::reconnect::ReconnectPolicy,
+        sink: Option<rness_mcp::NotificationSink>,
     ) -> Self {
         Self {
             connection: tokio::sync::Mutex::new(None),
@@ -114,6 +245,7 @@ impl ManagedConnection {
             server,
             defer_tools,
             policy,
+            sink,
             failure: Mutex::new(None),
             supervisor: Default::default(),
         }
@@ -129,10 +261,11 @@ async fn open(
     server: Server,
     registry: &Arc<ToolRegistry>,
     defer_tools: bool,
+    sink: Option<rness_mcp::NotificationSink>,
 ) -> Result<(Arc<McpConnection>, Vec<String>), McpError> {
     let conn = match server {
-        Server::Stdio(spec) => McpConnection::connect(spec).await?,
-        Server::Http(spec) => McpConnection::connect_http(spec).await?,
+        Server::Stdio(spec) => McpConnection::connect_with(spec, sink).await?,
+        Server::Http(spec) => McpConnection::connect_http_with(spec, sink).await?,
     };
     let tools = match conn.bridge_tools(registry).await {
         Ok(tools) => tools,
@@ -159,9 +292,14 @@ async fn establish(
                 .await
                 .map(|fresh| (fresh, deferred))
         }
-        None => open(managed.server.clone(), registry, managed.defer_tools)
-            .await
-            .map(|(conn, _)| (conn, managed.defer_tools)),
+        None => open(
+            managed.server.clone(),
+            registry,
+            managed.defer_tools,
+            managed.sink.clone(),
+        )
+        .await
+        .map(|(conn, _)| (conn, managed.defer_tools)),
     };
     match result {
         Ok((fresh, deferred)) => {
@@ -198,7 +336,14 @@ fn connect_in_background(
         if managed.cancel.is_cancelled() {
             return;
         }
-        match open(managed.server.clone(), &registry, managed.defer_tools).await {
+        match open(
+            managed.server.clone(),
+            &registry,
+            managed.defer_tools,
+            managed.sink.clone(),
+        )
+        .await
+        {
             Ok((conn, tools)) => {
                 if managed.cancel.is_cancelled() {
                     conn.disconnect(&registry).await;
@@ -405,6 +550,20 @@ pub fn install(
             let timeout_ms: u64 = spec.get::<Option<u64>>("timeout_ms")?.unwrap_or(30_000);
             let defer_tools: bool = spec.get::<Option<bool>>("defer_tools")?.unwrap_or(false);
             let background: bool = spec.get::<Option<bool>>("background")?.unwrap_or(false);
+            let channel: bool = spec.get::<Option<bool>>("channel")?.unwrap_or(false);
+            let sink: Option<rness_mcp::NotificationSink> = if channel {
+                let hooks = lua
+                    .app_data_ref::<HookSinkSlot>()
+                    .map(|slot| Arc::clone(&slot.0))
+                    .ok_or_else(|| err("MCP channel = true needs the plugin host"))?;
+                Some(Arc::new(ChannelRelay {
+                    server: name.clone(),
+                    hooks,
+                    channel: Default::default(),
+                }))
+            } else {
+                None
+            };
 
             if conns.lock().expect("mcp lock").contains_key(&name) {
                 return Err(err(format!("mcp server '{name}' is already connected")));
@@ -434,7 +593,7 @@ pub fn install(
                     timeout: Duration::from_millis(timeout_ms),
                 })
             };
-            let managed = Arc::new(ManagedConnection::new(server, defer_tools, policy));
+            let managed = Arc::new(ManagedConnection::new(server, defer_tools, policy, sink));
             if background {
                 {
                     let mut map = conns.lock().expect("mcp lock");
@@ -453,7 +612,12 @@ pub fn install(
                 return Ok(Vec::new());
             }
             let (conn, tools) = handle
-                .block_on(open(managed.server.clone(), &reg, defer_tools))
+                .block_on(open(
+                    managed.server.clone(),
+                    &reg,
+                    defer_tools,
+                    managed.sink.clone(),
+                ))
                 .map_err(err)?;
             handle.block_on(async { *managed.connection.lock().await = Some(conn) });
             supervise(&managed, &reg, &handle);
@@ -522,6 +686,7 @@ pub fn install(
                     },
                 };
                 row.set("state", state)?;
+                row.set("channel", managed.sink.is_some())?;
                 out.push(row)?;
             }
             Ok(out)
@@ -683,6 +848,80 @@ pub fn install(
         })?,
     )?;
 
+    let conns = Arc::clone(&connections);
+    let handle = rt.clone();
+    mcp.set(
+        "notify",
+        lua.create_function(
+            move |lua, (name, method, params): (String, String, Option<mlua::Value>)| {
+                let params = match params {
+                    None | Some(mlua::Value::Nil) => serde_json::json!({}),
+                    Some(value) => lua.from_value_guarded(value)?,
+                };
+                if !params.is_object() {
+                    return Err(err("rness.mcp.notify: params must be a table"));
+                }
+                let managed = managed(&conns, &name)?;
+                handle.block_on(async {
+                    let slot = managed.connection.lock().await;
+                    let connection = slot
+                        .as_ref()
+                        .ok_or_else(|| err(format!("mcp server '{name}' is not connected")))?;
+                    connection
+                        .notify_server(&method, params)
+                        .await
+                        .map_err(err)?;
+                    Ok(true)
+                })
+            },
+        )?,
+    )?;
+
     rness.set("mcp", mcp)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn channel_event_keeps_identifier_meta_and_string_values() {
+        let got = channel_event(
+            "hook",
+            &json!({
+                "content": "build failed",
+                "meta": {"severity": "high", "run_id": "1234", "bad-key": "x",
+                          "n": 5, "chat id": "y", "Ok_9": "z"},
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            json!({"server": "hook", "content": "build failed",
+                   "meta": {"severity": "high", "run_id": "1234", "Ok_9": "z"}})
+        );
+    }
+
+    #[test]
+    fn channel_event_rejects_missing_or_empty_content() {
+        assert!(channel_event("s", &json!({})).is_none());
+        assert!(channel_event("s", &json!({"content": 5})).is_none());
+        assert!(channel_event("s", &json!({"content": "  "})).is_none());
+        let got = channel_event("s", &json!({"content": "x", "meta": "nope"})).unwrap();
+        assert_eq!(got["meta"], json!({}));
+    }
+
+    #[test]
+    fn channel_event_caps_sizes_on_char_boundaries() {
+        let long = "é".repeat(MAX_CHANNEL_CONTENT);
+        let got = channel_event("s", &json!({"content": long})).unwrap();
+        let content = got["content"].as_str().unwrap();
+        assert!(content.len() <= MAX_CHANNEL_CONTENT);
+        assert!(content.len() >= MAX_CHANNEL_CONTENT - 1);
+        let meta: serde_json::Map<_, _> = (0..100).map(|i| (format!("k{i}"), json!("v"))).collect();
+        let got = channel_event("s", &json!({"content": "x", "meta": meta})).unwrap();
+        assert_eq!(got["meta"].as_object().unwrap().len(), MAX_META_ENTRIES);
+    }
 }

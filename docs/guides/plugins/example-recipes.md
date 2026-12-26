@@ -486,6 +486,17 @@ rness.hook.on("session_idle", function(ev)
   print("session idle:", ev.session)
 end)
 
+-- Fires when the host shows a session: once at startup and on each TUI
+-- session switch. Plugins use it to pick a target session for outside events.
+rness.hook.on("session_focus", function(ev)
+  print("focused:", ev.session)
+end)
+
+-- MCP channel hooks (servers connected with channel = true), see
+-- docs/guides/mcp-channels.md:
+--   channel_ready {server, channel, permission, instructions?}
+--   channel       {server, content, meta}
+
 -- Fires when a human prompt is committed (not injected context or hook
 -- messages). ev.index is 1-based per session; ev.parent is the parent id for
 -- delegated sessions (JSON null — not nil — for roots: test type(ev.parent)).

@@ -3018,3 +3018,117 @@ async fn session_tools_are_scoped_to_their_session_and_shadow_globals() {
     );
     assert_eq!(seen[3], vec!["Echo:"], "cleared from the next turn");
 }
+
+// -- channels --------------------------------------------------------------
+
+fn user_sources(svc: &SessionService, sid: &SessionId) -> Vec<(String, Option<MessageSource>)> {
+    svc.store()
+        .history(sid)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match &e.event {
+            SessionEvent::UserMessage(m) => Some((
+                m.content
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+                m.source.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn channel_event_starts_a_turn_is_never_a_command_and_records_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Scripted::new(vec![StepOutcome::Committed(assistant(
+        "ok",
+        StopReason::EndTurn,
+        vec![],
+    ))]);
+    let svc = service(dir.path(), provider.clone());
+    let sid = svc.create(None).unwrap();
+
+    // A leading "/" would be a slash command from a human; here it is text.
+    let body = "/compact now\n<channel source=\"ci\">x</channel>".to_string();
+    let disp = svc
+        .send_channel(&sid, UserIntent::Followup, body.clone(), "ci".into())
+        .unwrap();
+    assert_eq!(disp, Disposition::StartTurn);
+    svc.join(&sid).await;
+    assert_eq!(provider.seen(), vec![body.clone()]);
+    let users = user_sources(&svc, &sid);
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].0, body);
+    assert!(matches!(&users[0].1, Some(MessageSource::Channel { server }) if server == "ci"));
+}
+
+#[tokio::test]
+async fn channel_steer_joins_a_running_turn_and_followup_queues() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider = Scripted::gated(
+        vec![
+            StepOutcome::Committed(assistant("tool", StopReason::ToolUse, vec![("c1", "Echo")])),
+            StepOutcome::Committed(assistant("done", StopReason::EndTurn, vec![])),
+            StepOutcome::Committed(assistant("later", StopReason::EndTurn, vec![])),
+        ],
+        Arc::clone(&gate),
+    );
+    let svc = service(dir.path(), provider.clone());
+    let sid = svc.create(None).unwrap();
+    svc.send(&sid, UserIntent::Followup, text("start")).unwrap();
+    while provider.seen().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let steer = svc
+        .send_channel(&sid, UserIntent::Steer, "alert".into(), "mon".into())
+        .unwrap();
+    assert_eq!(steer, Disposition::Queued);
+    let follow = svc
+        .send_channel(&sid, UserIntent::Followup, "later".into(), "mon".into())
+        .unwrap();
+    assert_eq!(follow, Disposition::Queued);
+    gate.add_permits(3);
+    svc.join(&sid).await;
+
+    // The steer reached the second step of the running turn.
+    assert_eq!(provider.seen()[1], "start|alert");
+    let users = user_sources(&svc, &sid);
+    assert_eq!(users.len(), 3);
+    assert!(users[0].1.is_none());
+    for (_, source) in &users[1..] {
+        assert!(matches!(source, Some(MessageSource::Channel { server }) if server == "mon"));
+    }
+}
+
+#[tokio::test]
+async fn channel_event_rejects_inject_and_empty_text_without_logging() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), Scripted::new(vec![]));
+    let sid = svc.create(None).unwrap();
+    assert!(svc
+        .send_channel(&sid, UserIntent::Inject, "x".into(), "s".into())
+        .is_err());
+    assert!(svc
+        .send_channel(&sid, UserIntent::Followup, "  \n".into(), "s".into())
+        .is_err());
+    assert!(user_sources(&svc, &sid).is_empty());
+    assert_eq!(svc.phase(&sid), Phase::Idle);
+}
+
+#[test]
+fn channel_message_source_round_trips_through_serde() {
+    let source = MessageSource::Channel {
+        server: "ci".into(),
+    };
+    let json = serde_json::to_value(&source).unwrap();
+    assert_eq!(json["kind"], "channel");
+    assert_eq!(json["server"], "ci");
+    let back: MessageSource = serde_json::from_value(json).unwrap();
+    assert_eq!(back, source);
+}

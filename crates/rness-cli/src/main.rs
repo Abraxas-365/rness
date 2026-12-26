@@ -1463,6 +1463,8 @@ async fn run() -> anyhow::Result<u8> {
         .with_context(|| {
             format!("apply startup model/reasoning configuration to session {session}")
         })?;
+    // The session this host shows (TUI) or runs (-p); a TUI switch fires it again.
+    lua.fire_hook("session_focus", serde_json::json!({"session": session}));
     jobs.attach_sessions(&sessions);
     // Close child turns a dead host left open, only in the tree of the
     // session this host opens or resumes (and trees it later runs there).
@@ -3268,6 +3270,10 @@ async fn run_tui(
                                         {
                                             *watched.write().unwrap() = id.to_string();
                                             let _ = card_tx.send(id.to_string());
+                                            lua.fire_hook(
+                                                "session_focus",
+                                                serde_json::json!({"session": id}),
+                                            );
                                             let _ = host_tx.send(
                                                 rness_tui::app::Action::SwitchSession(
                                                     id.to_string(),

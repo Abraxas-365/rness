@@ -87,6 +87,12 @@ rness.plugins.setup({
   -- servers that use OAuth. rness.mcp_ui = { model = false } stops the
   -- one-time note telling the model a server needs a sign-in.
   { name = "mcp", file = "plugins/mcp.lua" },
+  -- MCP channels: servers connected with `channel = true` push events
+  -- (webhooks, alerts, chat) into the session as <channel source=...> messages
+  -- and their instructions reach the model; /channels lists them. Inert until
+  -- a server opts in. rness.channels = { delivery = "steer" } joins a running
+  -- turn instead of waiting for it to end.
+  { name = "channels", file = "plugins/channels.lua" },
   -- /title plus automatic titles (pure Lua): a fallback at once, then a model
   -- title from the first prompt. auto = "all" retitles on every prompt,
   -- "off" disables it; set profile (and system for a custom prompt) to keep

@@ -871,6 +871,12 @@ pub enum MessageSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
     },
+    /// An event an MCP channel server pushed into the session
+    /// (`notifications/claude/channel`, `rness.session.channel`). Never
+    /// parsed as a slash command or skill.
+    Channel {
+        server: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

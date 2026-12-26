@@ -139,6 +139,70 @@ fn valid_server_name(name: &str) -> bool {
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Observer of one server's inbound traffic. Both methods run on transport
+/// tasks: they must not block (forward to a channel).
+pub trait Notifications: Send + Sync {
+    /// Every (re)initialization, after the `initialize` result arrives and
+    /// before `notifications/initialized` is sent, so it always precedes the
+    /// notifications of that session.
+    fn initialized(&self, _init: &ServerInit) {}
+    /// A server notification the client does not handle itself.
+    /// `notifications/tools/list_changed` is consumed by the client and
+    /// never reaches the sink.
+    fn notification(&self, method: &str, params: &Value);
+}
+
+pub type NotificationSink = Arc<dyn Notifications>;
+
+/// What the server declared in its `initialize` result.
+#[derive(Debug, Clone, Default)]
+pub struct ServerInit {
+    /// `capabilities` object (`{}` when absent).
+    pub capabilities: Value,
+    /// `instructions` text, when the server supplied a non-empty string.
+    pub instructions: Option<String>,
+    /// `serverInfo` object (`{}` when absent).
+    pub server_info: Value,
+}
+
+impl ServerInit {
+    fn from_result(result: &Value) -> Self {
+        let object = |key: &str| match result.get(key) {
+            Some(value @ Value::Object(_)) => value.clone(),
+            _ => json!({}),
+        };
+        Self {
+            capabilities: object("capabilities"),
+            instructions: result
+                .get("instructions")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_owned),
+            server_info: object("serverInfo"),
+        }
+    }
+
+    /// Whether `capabilities.experimental[name]` is declared (any JSON object).
+    pub fn experimental(&self, name: &str) -> bool {
+        self.capabilities["experimental"][name].is_object()
+    }
+}
+
+/// Route one server notification: catalog changes wake the watcher, the
+/// rest go to the sink (if any).
+fn dispatch_notification(
+    method: &str,
+    params: &Value,
+    changed: &tokio::sync::Notify,
+    sink: Option<&NotificationSink>,
+) {
+    if method == "notifications/tools/list_changed" {
+        changed.notify_one();
+    } else if let Some(sink) = sink {
+        sink.notification(method, params);
+    }
+}
+
 /// Version offered in `initialize`. Servers may answer with any version in
 /// [`SUPPORTED_PROTOCOL_VERSIONS`]; anything else fails the handshake.
 /// 2025-11-25 is accepted (its additions are capability-gated and we declare
@@ -269,6 +333,10 @@ pub struct McpConnection {
     reinit: tokio::sync::Mutex<()>,
     changed: Arc<tokio::sync::Notify>,
     deferred: AtomicBool,
+    /// Kept for [`Self::reconnect`], which hands it to the fresh connection.
+    sink: Option<NotificationSink>,
+    /// Latest `initialize` result (HTTP re-initialization refreshes it).
+    init: Mutex<ServerInit>,
 }
 
 impl Drop for McpConnection {
@@ -288,6 +356,16 @@ impl McpConnection {
     /// the live connection. Does NOT register tools yet — see
     /// [`Self::bridge_tools`].
     pub async fn connect(spec: StdioServer) -> Result<Arc<Self>, McpError> {
+        Self::connect_with(spec, None).await
+    }
+
+    /// [`Self::connect`] with a sink for server notifications. The sink is
+    /// installed before the handshake, so nothing the server sends early is
+    /// lost, and carried over by [`Self::reconnect`].
+    pub async fn connect_with(
+        spec: StdioServer,
+        sink: Option<NotificationSink>,
+    ) -> Result<Arc<Self>, McpError> {
         if !valid_server_name(&spec.name) {
             return Err(McpError::BadServerName { server: spec.name });
         }
@@ -320,6 +398,7 @@ impl McpConnection {
         // Server requests are answered through the connection, set once built.
         let replier: Arc<std::sync::OnceLock<std::sync::Weak<Self>>> = Arc::default();
         let reader_replier = replier.clone();
+        let reader_sink = sink.clone();
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout);
             while let Ok(Some(line)) = read_frame(&mut lines).await {
@@ -340,8 +419,14 @@ impl McpConnection {
                                     tokio::time::timeout(conn.timeout, conn.send_raw(&reply)).await;
                             });
                         }
-                    } else if method == "notifications/tools/list_changed" {
-                        reader_changed.notify_one();
+                    } else if let Some(method) = method.as_str() {
+                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                        dispatch_notification(
+                            method,
+                            &params,
+                            &reader_changed,
+                            reader_sink.as_ref(),
+                        );
                     }
                     continue;
                 }
@@ -382,6 +467,8 @@ impl McpConnection {
             closed,
             changed,
             deferred: AtomicBool::new(false),
+            sink,
+            init: Default::default(),
             reader: Some(reader.abort_handle()),
             http_reader: Default::default(),
             cancel: Default::default(),
@@ -392,6 +479,7 @@ impl McpConnection {
 
         // MCP handshake: initialize → initialized notification.
         let result = conn.request("initialize", initialize_params()).await?;
+        conn.record_init(&result);
         let version = result["protocolVersion"].as_str().unwrap_or("");
         if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
             return Err(McpError::Protocol {
@@ -404,10 +492,20 @@ impl McpConnection {
     }
 
     pub async fn connect_http(spec: http::HttpServer) -> Result<Arc<Self>, McpError> {
+        Self::connect_http_with(spec, None).await
+    }
+
+    /// [`Self::connect_http`] with a notification sink (see [`Self::connect_with`]).
+    /// Notifications arrive in POST response streams and, when
+    /// `sse.notifications` is set, on the standalone GET stream.
+    pub async fn connect_http_with(
+        spec: http::HttpServer,
+        sink: Option<NotificationSink>,
+    ) -> Result<Arc<Self>, McpError> {
         if !valid_server_name(&spec.name) {
             return Err(McpError::BadServerName { server: spec.name });
         }
-        let transport = http::HttpTransport::new(spec.clone())?;
+        let transport = http::HttpTransport::new(spec.clone(), sink.clone())?;
         let conn = Arc::new(Self {
             server: spec.name,
             spec: None,
@@ -426,6 +524,8 @@ impl McpConnection {
             reinit: Default::default(),
             changed: Default::default(),
             deferred: AtomicBool::new(false),
+            sink,
+            init: Default::default(),
         });
         let result = match conn.request("initialize", initialize_params()).await {
             Ok(result) => result,
@@ -434,6 +534,7 @@ impl McpConnection {
                 return Err(error);
             }
         };
+        conn.record_init(&result);
         if let Err(error) = transport.set_version(result["protocolVersion"].as_str().unwrap_or(""))
         {
             transport.close().await;
@@ -461,10 +562,12 @@ impl McpConnection {
     /// Explicit reconnection, never a replay of failed tool calls.
     pub async fn reconnect(&self, registry: &ToolRegistry) -> Result<Arc<Self>, McpError> {
         self.disconnect(registry).await;
+        let sink = self.sink.clone();
         let conn = match &self.spec {
-            Some(spec) => Self::connect(spec.clone()).await?,
+            Some(spec) => Self::connect_with(spec.clone(), sink).await?,
             None => {
-                Self::connect_http(self.http.as_ref().expect("HTTP transport").spec.clone()).await?
+                let spec = self.http.as_ref().expect("HTTP transport").spec.clone();
+                Self::connect_http_with(spec, sink).await?
             }
         };
         conn.deferred
@@ -482,6 +585,35 @@ impl McpConnection {
 
     pub fn server(&self) -> &str {
         &self.server
+    }
+
+    fn record_init(&self, result: &Value) {
+        let init = ServerInit::from_result(result);
+        if let Some(sink) = &self.sink {
+            sink.initialized(&init);
+        }
+        *self.init.lock().expect("init lock") = init;
+    }
+
+    /// What the server declared in its latest `initialize` result.
+    pub fn server_init(&self) -> ServerInit {
+        self.init.lock().expect("init lock").clone()
+    }
+
+    /// Send a client notification (`method`, `params`) to the server.
+    pub async fn notify_server(&self, method: &str, params: Value) -> Result<(), McpError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(McpError::Closed {
+                server: self.server.clone(),
+            });
+        }
+        match tokio::time::timeout(self.timeout, self.notify(method, params)).await {
+            Ok(result) => result,
+            Err(_) => Err(McpError::Timeout {
+                server: self.server.clone(),
+                timeout_ms: self.timeout.as_millis() as u64,
+            }),
+        }
     }
 
     async fn send_raw(&self, payload: &Value) -> Result<(), McpError> {
@@ -568,6 +700,7 @@ impl McpConnection {
                 message: "missing HTTP response".into(),
             })?;
         http.set_version(result["protocolVersion"].as_str().unwrap_or(""))?;
+        self.record_init(&result);
         let initialized =
             json!({"jsonrpc":"2.0", "method":"notifications/initialized", "params":{}});
         self.http_post(http, &initialized).await?;

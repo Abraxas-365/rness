@@ -1403,6 +1403,13 @@ impl LuaHost {
                                 let _ = tx.send(Cmd::Task { wake });
                             }
                         }));
+                        // MCP channel events become Lua hooks on this thread.
+                        let hook_tx = command_tx.clone();
+                        rt.set_mcp_hook_sink(std::sync::Arc::new(move |event: &str, payload| {
+                            if let Some(tx) = hook_tx.upgrade() {
+                                let _ = tx.send(Cmd::FireHook { event: event.into(), payload });
+                            }
+                        }));
                         if let Some(path) = &init {
                             match rt.startup(path) {
                                 Ok(startup) => config = startup,

@@ -486,6 +486,36 @@ pub fn install(
         })?,
     )?;
 
+    // Deliver an MCP channel event (plugins/channels.lua): never parsed as a
+    // slash command or skill. opts.steer joins a running turn at its next
+    // step; otherwise it queues behind it. Idle sessions start a turn.
+    let s = Arc::clone(&sessions);
+    let channel_rt = rt.clone();
+    session.set(
+        "channel",
+        lua.create_function(
+            move |_, (id, server, text, opts): (String, String, String, Option<Table>)| {
+                let steer = match &opts {
+                    Some(t) => t.get::<Option<bool>>("steer")?.unwrap_or(false),
+                    None => false,
+                };
+                let intent = if steer {
+                    UserIntent::Steer
+                } else {
+                    UserIntent::Followup
+                };
+                let _guard = channel_rt.enter();
+                let disposition = s.send_channel(&id, intent, text, server).map_err(err)?;
+                Ok(match disposition {
+                    Disposition::Command(_) => "command",
+                    Disposition::StartTurn => "started",
+                    Disposition::Queued => "queued",
+                    Disposition::LogOnly => "logged",
+                })
+            },
+        )?,
+    )?;
+
     // Inject context into a session without waking its idle state. The message
     // is visible to the model on the next step but does not start a turn.
     let s = Arc::clone(&sessions);

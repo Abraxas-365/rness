@@ -135,6 +135,8 @@ rness.ui.messagebox = {
       -- Subagent settle notices ([subagent <id> settled: ...]); unset keys fall back to job.
       agent = { display = "preview", preview_lines = 6, label = { text = "Agent", style = "tool_name" } },
       external = { label = { text = "External", style = "tool_name" } },
+      -- Events pushed by MCP channel servers (plugins/channels.lua).
+      channel = { label = { text = "Channel", style = "tool_name" } },
     },
   },
   assistant = { style = "assistant_text", marker = false },

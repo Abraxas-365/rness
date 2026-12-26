@@ -431,7 +431,8 @@ mod permission_tests {
             "instructions": {"display":"collapsed"},
             "job": {"label":{"text":"Job","style":"tool_name"}},
             "agent": {"label":{"text":"Agent","style":"tool_name"}},
-            "external": {"visible": false}
+            "external": {"visible": false},
+            "channel": {"label":{"text":"Channel"}}
         });
         super::validate_messagebox(&config, "messagebox", "root").unwrap();
         for bad in [
@@ -792,9 +793,10 @@ fn validate_messagebox(value: &serde_json::Value, path: &str, section: &str) -> 
             ("message", "sources") if path.ends_with(".user") && !path.contains(".sources.") => {
                 Some("sources")
             }
-            ("sources", "hook" | "instructions" | "context" | "job" | "agent" | "external") => {
-                Some("message")
-            }
+            (
+                "sources",
+                "hook" | "instructions" | "context" | "job" | "agent" | "external" | "channel",
+            ) => Some("message"),
             ("message", "tags") if path.ends_with(".sources.hook") => Some("tags"),
             ("message", "names") if path.ends_with(".sources.context") => Some("tags"),
             ("tags", _) => Some("message"),

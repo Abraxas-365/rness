@@ -62,6 +62,7 @@ pub(crate) struct HttpTransport {
     pub(crate) auth: Option<Arc<crate::auth::McpAuth>>,
     session: Mutex<Option<String>>,
     version: Mutex<Option<String>>,
+    sink: Option<crate::NotificationSink>,
 }
 
 /// Incremental SSE framing, bounded per event (not per long-lived connection).
@@ -130,7 +131,10 @@ impl Decoder {
 }
 
 impl HttpTransport {
-    pub fn new(spec: HttpServer) -> Result<Arc<Self>, McpError> {
+    pub fn new(
+        spec: HttpServer,
+        sink: Option<crate::NotificationSink>,
+    ) -> Result<Arc<Self>, McpError> {
         let error = |message: &str| McpError::Protocol {
             server: spec.name.clone(),
             message: message.into(),
@@ -191,6 +195,7 @@ impl HttpTransport {
             auth,
             session: Mutex::new(None),
             version: Mutex::new(None),
+            sink,
         }))
     }
     fn error(&self, message: impl Into<String>) -> McpError {
@@ -342,8 +347,9 @@ impl HttpTransport {
             if accepted.status() != reqwest::StatusCode::ACCEPTED {
                 return Err(self.error("MCP server-request reply expected HTTP 202"));
             }
-        } else if method == "notifications/tools/list_changed" {
-            changed.notify_one();
+        } else if let Some(method) = method.as_str() {
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            crate::dispatch_notification(method, &params, changed, self.sink.as_ref());
         }
         Ok(true)
     }

@@ -136,6 +136,7 @@ fn source_key(source: &rness_protocol::events::MessageSource) -> &'static str {
         MessageSource::JobCompletion { id } if id.starts_with("settle:") => "agent",
         MessageSource::JobCompletion { .. } => "job",
         MessageSource::ExternalPrompt { .. } => "external",
+        MessageSource::Channel { .. } => "channel",
     }
 }
 

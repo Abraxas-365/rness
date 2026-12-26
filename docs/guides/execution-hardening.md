@@ -85,6 +85,9 @@ rness.mcp.connect {
 }
 ```
 
+Add `channel = true` to let the server push events into the session as
+`<channel>` messages (Claude Code's `claude/channel`); see [MCP channels](mcp-channels.md).
+
 The retry budget is per explicit connect (not reset after a short-lived successful
 handshake). Disconnect cancels retries. Calls with uncertain outcomes are never
 replayed; callers must decide whether retrying a mutation is safe.

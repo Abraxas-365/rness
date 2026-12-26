@@ -1789,6 +1789,12 @@ impl LuaRuntime {
         result.map_err(|e| user_message(&e))
     }
 
+    /// Route MCP channel events (`rness.mcp.connect{channel = true}`) to
+    /// `sink`, which fires them as Lua hooks on the VM thread.
+    pub fn set_mcp_hook_sink(&self, sink: crate::api::mcp::HookSink) {
+        crate::api::mcp::set_hook_sink(&self.lua, sink);
+    }
+
     /// Route `rness.task` wake-ups to `sink` (the host forwards them back
     /// to the VM thread, which calls [`Self::wake_task`]).
     pub fn set_task_sink(&self, sink: crate::api::task::TaskSink) {
