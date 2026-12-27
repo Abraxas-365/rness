@@ -45,6 +45,12 @@
 //!   `notifications/claude/channel` fires the hook `channel` with
 //!   `{server, content, meta}` (meta: string values under identifier keys;
 //!   others dropped). plugins/channels.lua delivers them to the session.
+//!   A server that also declared `claude/channel/permission` may answer a
+//!   relayed tool-approval request with `notifications/claude/channel/permission`
+//!   {request_id, behavior = "allow"|"deny"}: the hook `channel_permission`
+//!   fires with `{server, request_id, behavior}` (malformed verdicts and
+//!   verdicts from servers without the capability are dropped). See
+//!   rness.approval (api/approval.rs) for the question side.
 //!
 //! Blocking on the VM actor (stalls Lua, never the engine) — same
 //! stance as rness.http and rness.subagents. Connections live across
@@ -112,6 +118,12 @@ pub fn set_hook_sink(lua: &Lua, sink: HookSink) {
     lua.set_app_data(HookSinkSlot(sink));
 }
 
+/// The installed hook sink, if the host set one.
+pub(crate) fn hook_sink(lua: &Lua) -> Option<HookSink> {
+    lua.app_data_ref::<HookSinkSlot>()
+        .map(|slot| Arc::clone(&slot.0))
+}
+
 /// Largest channel event body accepted (bytes); longer content is cut.
 pub const MAX_CHANNEL_CONTENT: usize = 64 * 1024;
 const MAX_META_ENTRIES: usize = 32;
@@ -123,6 +135,10 @@ const MAX_META_VALUE: usize = 1024;
 pub const CHANNEL_CAPABILITY: &str = "claude/channel";
 pub const CHANNEL_PERMISSION_CAPABILITY: &str = "claude/channel/permission";
 pub const CHANNEL_NOTIFICATION: &str = "notifications/claude/channel";
+/// Server → client verdict on a relayed permission request.
+pub const CHANNEL_PERMISSION_NOTIFICATION: &str = "notifications/claude/channel/permission";
+/// Client → server: a tool call is waiting for approval.
+pub const CHANNEL_PERMISSION_REQUEST: &str = "notifications/claude/channel/permission_request";
 
 /// `meta` keys must be identifiers: ASCII letters, digits and underscores.
 fn meta_key(key: &str) -> bool {
@@ -171,26 +187,50 @@ pub fn channel_event(server: &str, params: &serde_json::Value) -> Option<serde_j
     }))
 }
 
+/// Validate one `notifications/claude/channel/permission` params object into
+/// the `channel_permission` hook payload. `None` = malformed: `request_id`
+/// must be a short string and `behavior` exactly `allow` or `deny`.
+pub fn permission_verdict(server: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
+    let request_id = params.get("request_id")?.as_str()?;
+    if request_id.is_empty() || request_id.len() > 64 {
+        return None;
+    }
+    let behavior = params.get("behavior")?.as_str()?;
+    if !matches!(behavior, "allow" | "deny") {
+        return None;
+    }
+    Some(serde_json::json!({
+        "server": server,
+        "request_id": request_id,
+        "behavior": behavior,
+    }))
+}
+
 /// The notification observer of a `channel = true` server.
 struct ChannelRelay {
     server: String,
     hooks: HookSink,
     /// The latest initialize declared the channel capability.
     channel: std::sync::atomic::AtomicBool,
+    /// ... and `claude/channel/permission` (only meaningful with `channel`).
+    permission: std::sync::atomic::AtomicBool,
 }
 
 impl rness_mcp::Notifications for ChannelRelay {
     fn initialized(&self, init: &rness_mcp::ServerInit) {
         let channel = init.experimental(CHANNEL_CAPABILITY);
+        let permission = channel && init.experimental(CHANNEL_PERMISSION_CAPABILITY);
         self.channel
             .store(channel, std::sync::atomic::Ordering::Release);
+        self.permission
+            .store(permission, std::sync::atomic::Ordering::Release);
         if !channel {
             tracing::warn!(server = %self.server, "MCP server connected with channel = true but does not declare the claude/channel capability; its events are ignored");
         }
         let mut payload = serde_json::json!({
             "server": self.server,
             "channel": channel,
-            "permission": channel && init.experimental(CHANNEL_PERMISSION_CAPABILITY),
+            "permission": permission,
         });
         // Absent rather than JSON null (which reaches Lua as a userdata).
         if let Some(text) = &init.instructions {
@@ -200,6 +240,21 @@ impl rness_mcp::Notifications for ChannelRelay {
     }
 
     fn notification(&self, method: &str, params: &serde_json::Value) {
+        if method == CHANNEL_PERMISSION_NOTIFICATION {
+            // A verdict from a server that never declared the permission
+            // capability is not trusted to approve anything.
+            if !self.permission.load(std::sync::atomic::Ordering::Acquire) {
+                tracing::debug!(server = %self.server, "permission verdict from a server without the capability dropped");
+                return;
+            }
+            match permission_verdict(&self.server, params) {
+                Some(payload) => (self.hooks)("channel_permission", payload),
+                None => {
+                    tracing::warn!(server = %self.server, "malformed permission verdict dropped (request_id, behavior allow|deny)")
+                }
+            }
+            return;
+        }
         if method != CHANNEL_NOTIFICATION {
             tracing::debug!(server = %self.server, method, "MCP notification ignored");
             return;
@@ -560,6 +615,7 @@ pub fn install(
                     server: name.clone(),
                     hooks,
                     channel: Default::default(),
+                    permission: Default::default(),
                 }))
             } else {
                 None

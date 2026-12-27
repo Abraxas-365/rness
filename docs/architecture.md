@@ -450,6 +450,15 @@ Build order follows the dependency graph:
   its process group, MCP notifies the server, Lua tools stop at the next
   VM hook or awaited query); after that the dispatcher abandons it and
   commits a cancelled result, so Ctrl-C never waits on a stuck tool.
+- **Approval relay SHIPPED**: besides the single answerer, `Approvals`
+  has an optional `Relay` (`approval.rs`). Under `Ask` it is raced
+  against the answerer; the first verdict wins and the loser's future is
+  dropped (that closes the TUI overlay, ACP request or HTTP question).
+  The Lua layer mounts it (`rness.approval`, hooks `approval_open` /
+  `approval_close`) and `plugins/channels.lua` forwards the prompt to MCP
+  channel servers that declared `claude/channel/permission`
+  (`docs/guides/mcp-channels.md`). Allow/Never policies and runs with no
+  answerer never reach the relay.
   `ApprovalRequest` now carries the session id (protocol-owned,
   same shape everywhere).
 - **Workspace instructions SHIPPED** (dsh agent-instructions model):

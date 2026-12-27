@@ -221,10 +221,18 @@ const STUB: &str = r#"
     rness.tool.register { name = "dump", run = function() return #calls == 0 and "[]" or rness.json.encode(calls) end }
 "#;
 
+/// The buffer store lives in a throwaway directory, never in `$HOME`.
+fn store_dir() -> String {
+    tempfile::tempdir().unwrap().keep().display().to_string()
+}
+
 async fn plugin_host(config: &str) -> LuaHost {
     let host = LuaHost::spawn().unwrap();
     host.load("stub", STUB).await.unwrap();
     host.load("config", config).await.unwrap();
+    host.load("store", &format!("rness.channels.dir = {:?}", store_dir()))
+        .await
+        .unwrap();
     host.load("channels", PLUGIN).await.unwrap();
     host
 }
@@ -455,9 +463,15 @@ async fn server_events_start_a_turn_with_channel_source_in_the_session_log() {
     let dir = tempfile::tempdir().unwrap();
     let script = write_server(dir.path());
     let (host, sessions, _registry) = session_host(dir.path()).await;
-    host.load("config", "rness.channels = { tick_seconds = 1 }")
-        .await
-        .unwrap();
+    host.load(
+        "config",
+        &format!(
+            "rness.channels = {{ tick_seconds = 1, dir = {:?} }}",
+            store_dir()
+        ),
+    )
+    .await
+    .unwrap();
     host.load("channels", PLUGIN).await.unwrap();
     let sid = sessions.create(None).unwrap();
     host.load(

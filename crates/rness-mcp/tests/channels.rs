@@ -185,3 +185,112 @@ async fn connect_without_a_sink_still_works() {
     let conn = McpConnection::connect(spec(dir.path())).await.unwrap();
     assert!(conn.server_init().experimental("claude/channel"));
 }
+
+/// Permission-relay peer: argv[1] is the JSON value declared for
+/// `claude/channel/permission` (or "absent"). A `permission_request` is
+/// answered with the verdict named by the request's `tool_name` (`allow` /
+/// `deny`), plus a stale id and a duplicate, like a chatty real bridge.
+const PERMISSION_SERVER: &str = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def verdict(request_id, behavior):
+    send({"jsonrpc": "2.0", "method": "notifications/claude/channel/permission",
+          "params": {"request_id": request_id, "behavior": behavior}})
+
+experimental = {"claude/channel": {}}
+if sys.argv[1] != "absent":
+    experimental["claude/channel/permission"] = json.loads(sys.argv[1])
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}, "experimental": experimental},
+            "serverInfo": {"name": "perm", "version": "1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": []}})
+    elif method == "notifications/claude/channel/permission_request":
+        p = msg["params"]
+        send({"jsonrpc": "2.0", "method": "notifications/claude/channel",
+              "params": {"content": "got " + json.dumps(p, sort_keys=True)}})
+        verdict("zzzzz", "allow")
+        verdict(p["request_id"], p["tool_name"])
+        verdict(p["request_id"], "deny")
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no such method"}})
+"#;
+
+fn permission_spec(dir: &std::path::Path, capability: &str) -> StdioServer {
+    let script = dir.join("perm.py");
+    std::fs::write(&script, PERMISSION_SERVER).unwrap();
+    StdioServer {
+        name: "perm".into(),
+        command: "python3".into(),
+        args: vec![script.to_string_lossy().into_owned(), capability.into()],
+        env: vec![],
+        cwd: None,
+        timeout: Duration::from_secs(5),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_capability_is_declared_by_object_or_true_but_not_false_or_absent() {
+    for (declared, expected) in [
+        ("{}", true),
+        (r#"{"x": 1}"#, true),
+        ("true", true),
+        ("false", false),
+        ("null", false),
+        ("absent", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = McpConnection::connect(permission_spec(dir.path(), declared))
+            .await
+            .unwrap();
+        let init = conn.server_init();
+        assert!(init.experimental("claude/channel"));
+        assert_eq!(
+            init.experimental("claude/channel/permission"),
+            expected,
+            "declared {declared}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_request_reaches_the_server_and_verdicts_return_through_the_sink() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let conn =
+        McpConnection::connect_with(permission_spec(dir.path(), "{}"), Some(recorder.clone()))
+            .await
+            .unwrap();
+    wait_for(&recorder, 1).await;
+    let params = json!({
+        "request_id": "abcde",
+        "tool_name": "deny",
+        "description": "Run shell command",
+        "input_preview": r#"{"command": "ls"}"#,
+    });
+    conn.notify_server(
+        "notifications/claude/channel/permission_request",
+        params.clone(),
+    )
+    .await
+    .unwrap();
+
+    // init + echo of the exact params + three verdicts, in the server's order.
+    let log = wait_for(&recorder, 5).await;
+    let echoed = log[1]
+        .strip_prefix("notifications/claude/channel got ")
+        .expect("the server echoes the request it received");
+    assert_eq!(serde_json::from_str::<Value>(echoed).unwrap(), params);
+    assert!(log[2].starts_with("notifications/claude/channel/permission"));
+}

@@ -5,6 +5,7 @@
 //! drain). The modules here are the larger bridges: engine services and
 //! host conveniences. Richer `ui` components land in M5.
 
+pub mod approval;
 pub mod config;
 pub mod fs;
 pub mod http;

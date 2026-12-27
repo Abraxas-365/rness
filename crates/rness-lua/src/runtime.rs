@@ -1844,6 +1844,9 @@ impl LuaRuntime {
         crate::api::task::set_runtime(&self.lua, rt.clone());
         crate::api::llm::install(&self.lua, &rness, sessions.clone())?;
         crate::api::subagents::install(&self.lua, &rness, subagents, sessions, rt.clone())?;
+        // Before mcp::install moves `registry`: the permission relay races
+        // the local approval answerer through the same seam.
+        crate::api::approval::install(&self.lua, &rness, &registry)?;
         crate::api::mcp::install(&self.lua, &rness, registry, mcp, rt)?;
         Ok(())
     }
@@ -2377,6 +2380,16 @@ pub(crate) enum ExecuteStep {
 pub struct HookCounts(std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>);
 
 impl HookCounts {
+    #[cfg(test)]
+    pub(crate) fn bump_for_test(&self, event: &str) {
+        *self
+            .0
+            .lock()
+            .expect("hook counts lock")
+            .entry(event.to_owned())
+            .or_default() += 1;
+    }
+
     pub fn has(&self, event: &str) -> bool {
         self.0
             .lock()

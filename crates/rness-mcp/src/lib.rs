@@ -182,9 +182,12 @@ impl ServerInit {
         }
     }
 
-    /// Whether `capabilities.experimental[name]` is declared (any JSON object).
+    /// Whether `capabilities.experimental[name]` is declared: an object
+    /// (`{}` is the convention) or `true`. `false`, `null` and anything
+    /// else mean not declared.
     pub fn experimental(&self, name: &str) -> bool {
-        self.capabilities["experimental"][name].is_object()
+        let value = &self.capabilities["experimental"][name];
+        value.is_object() || value.as_bool() == Some(true)
     }
 }
 
@@ -1215,6 +1218,24 @@ fn decode_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experimental_capability_is_declared_by_an_object_or_true_only() {
+        let init = |experimental: Value| {
+            ServerInit::from_result(&json!({"capabilities": {"experimental": experimental}}))
+        };
+        let got = init(json!({
+            "a": {}, "b": {"x": 1}, "c": true, "d": false, "e": null, "f": 0, "g": "yes", "h": []
+        }));
+        assert!(got.experimental("a"), "empty object");
+        assert!(got.experimental("b"), "object with fields");
+        assert!(got.experimental("c"), "true");
+        for name in ["d", "e", "f", "g", "h", "missing"] {
+            assert!(!got.experimental(name), "{name} is not declared");
+        }
+        assert!(!ServerInit::from_result(&json!({})).experimental("a"));
+        assert!(!init(json!("nope")).experimental("a"));
+    }
 
     #[test]
     fn rich_results_preserve_order_errors_and_durable_images() {

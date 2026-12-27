@@ -1155,6 +1155,24 @@ impl App {
         }
     }
 
+    /// Close the approval overlay when the engine no longer waits for it:
+    /// the question was answered elsewhere (a relayed channel verdict) or its
+    /// turn was cancelled, so the engine dropped its end of the answer wire.
+    /// Returns whether an overlay was closed.
+    pub fn drop_withdrawn_approval(&mut self) -> bool {
+        let withdrawn = self
+            .model
+            .pending_approval
+            .as_ref()
+            .is_some_and(|pending| pending.respond.is_closed());
+        if withdrawn {
+            self.model.pending_approval = None;
+            self.input_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        withdrawn
+    }
+
     pub fn apply(&mut self, action: Action) {
         if matches!(
             &action,
@@ -1940,6 +1958,7 @@ pub async fn run(
             }
             _ = tokio::time::sleep(tick) => {}
         }
+        app.drop_withdrawn_approval();
         if let Some(payload) = app.edit_prompt.take() {
             // The reader must relinquish stdin before handing it to an editor.
             let _guard = terminal_input.lock().await;
@@ -4008,6 +4027,59 @@ mod tests {
         assert!(
             matches!(app.route_key(KeyEvent::from(KeyCode::Enter)).as_slice(), [Action::Submit(text)] if text == "j")
         );
+    }
+
+    #[test]
+    fn approval_overlay_closes_when_the_engine_withdraws_the_question() {
+        use crate::modules::approval::{self, PendingApproval};
+        use crossterm::event::{KeyCode, KeyEvent};
+        use rness_protocol::api::{ApprovalDecision, ApprovalRequest};
+
+        let backend = Arc::new(FakeBackend {
+            history: prior_history("s1"),
+        });
+        let mut slots = Slots::default();
+        crate::modules::input::install(&mut slots);
+        approval::install(&mut slots);
+        let mut app = App::new(Model::new("s1".into(), "m".into()), slots, backend);
+        assert!(!app.drop_withdrawn_approval(), "nothing pending");
+
+        let pending = |call: &str| {
+            let (respond, answered) = tokio::sync::oneshot::channel::<ApprovalDecision>();
+            (
+                PendingApproval {
+                    request: ApprovalRequest {
+                        session: "s1".into(),
+                        call: call.into(),
+                        tool: "Bash".into(),
+                        args: serde_json::json!({"command": "ls"}).into(),
+                        reason: None,
+                    },
+                    respond,
+                },
+                answered,
+            )
+        };
+
+        // Still awaited: the overlay stays and owns the keys.
+        let (first, _alive) = pending("c1");
+        app.model.pending_approval = Some(first);
+        assert!(!app.drop_withdrawn_approval());
+        assert!(app.model.pending_approval.is_some());
+
+        // The engine dropped its end (answered remotely): the overlay closes
+        // and focus returns to the editor.
+        let (second, answered) = pending("c2");
+        app.model.pending_approval = Some(second);
+        drop(answered);
+        let epoch = app.input_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(app.drop_withdrawn_approval());
+        assert!(app.model.pending_approval.is_none());
+        assert_eq!(
+            app.input_epoch.load(std::sync::atomic::Ordering::SeqCst),
+            epoch + 1
+        );
+        assert!(app.route_key(KeyEvent::from(KeyCode::Char('y'))).is_empty());
     }
 
     #[test]

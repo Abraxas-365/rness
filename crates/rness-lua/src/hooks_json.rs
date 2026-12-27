@@ -89,6 +89,9 @@ const KNOWN_HOOK_POINTS: &[&str] = &[
     "session_focus",
     "channel",
     "channel_ready",
+    "channel_permission",
+    "approval_open",
+    "approval_close",
 ];
 
 /// Generate Lua code that registers all command hooks from a parsed config.
