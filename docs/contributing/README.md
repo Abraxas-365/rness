@@ -35,7 +35,7 @@ Check the [invariants](../invariants.md) before changing session persistence or 
 - `crates/rness-engine/tests/service.rs`: durable service configuration and lifecycle.
 - `crates/rness-tools/tests/subagent_tool.rs`: model-facing dispatch and job behavior.
 - `crates/rness-lua/src/api/config.rs`: startup declarations and retained-VM behavior.
-- `crates/rness-providers/src/auth/flow.rs`: provider sign-ins. A new one implements `LoginFlow` and is listed in `LoginFlows::default`; standard OAuth needs only configuration (`auth/declared.rs`).
+- `crates/rness-providers/src/auth/flow.rs`: provider sign-ins. A new one implements `LoginFlow` and is listed in `LoginFlows::default`; standard OAuth needs only configuration (`auth/declared.rs`). See [Add a provider sign-in](../guides/configuration/provider-sign-ins.md).
 - `crates/rness-providers/tests/routes_auth.rs`: protocol-specific authentication headers over local HTTP.
 
 ## Before submitting a change

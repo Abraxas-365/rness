@@ -16,6 +16,7 @@ export const sidebar = [
   group('Guides', [
     group('Configuration', [
       page('guides/configuration/init-lua'),
+      page('guides/configuration/provider-sign-ins'),
       page('guides/system-prompt'),
       page('guides/configuration/colorschemes'),
       page('guides/configuration/tui-commands'),
@@ -39,6 +40,7 @@ export const sidebar = [
     ]),
     group('Integration and safety', [
       page('guides/execution-hardening'),
+      page('guides/mcp-channels'),
       page('guides/control-socket'),
       page('guides/acp'),
     ]),

@@ -14,6 +14,7 @@ These pages describe the current source checkout, not a versioned stable release
 | Organize personal Lua configuration | [The init.lua entry point](guides/configuration/init-lua.md) |
 | Understand providers, profiles, and roles | [Configuration concepts](explanation/providers-models-profiles-agents.md) |
 | Use multiple accounts for one provider (e.g. two Anthropic accounts) | [Provider configuration reference](reference/configuration/providers.md#multiple-accounts-per-provider) |
+| Sign in to a service rness does not know (OAuth), from Lua or Rust | [Add a provider sign-in](guides/configuration/provider-sign-ins.md) |
 | Look up agent fields | [Agent configuration reference](reference/configuration/agents.md) |
 | Set the base prompt and add tool guidance sections | [System prompt guide](guides/system-prompt.md), [reference](reference/configuration/agents.md#system-prompt) |
 | Understand scheduling, MCP, server auth and output retention | [Execution hardening](guides/execution-hardening.md) |

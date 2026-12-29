@@ -129,7 +129,7 @@ After a restart, sign in with `rness auth login --provider acme` or `/login acme
 
 Endpoints and `base_url` must use HTTPS (HTTP is accepted on this machine only). Requests carry the access token as a bearer token. Tokens are refreshed within five minutes of expiry, and once when a request is answered with 401. Unknown fields fail startup, and an `id` cannot be the name of a built-in sign-in.
 
-Client secrets, exchanging the token for an API key, and services with their own API format are not covered: they need a `LoginFlow` or an adapter in `rness-providers`.
+Client secrets, exchanging the token for an API key, and services with their own API format are not covered: they need a `LoginFlow` or an adapter in `rness-providers`. [Add a provider sign-in](../../guides/configuration/provider-sign-ins.md) walks through both ways, with a browser example and common errors.
 
 ## GitHub Copilot
 
