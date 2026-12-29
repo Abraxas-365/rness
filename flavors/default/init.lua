@@ -83,6 +83,8 @@ rness.plugins.setup({
   -- step (delivery = "steer"): rness.schedule = { delivery = "steer" }.
   -- { name = "schedule", file = "plugins/schedule.lua" },
   { name = "commands", file = "plugins/commands.lua" },
+  -- /login and /logout for model providers that sign in with OAuth.
+  { name = "login", file = "plugins/login.lua" },
   -- /mcp (list, login, logout, reconnect) and sign-in notices for remote MCP
   -- servers that use OAuth. rness.mcp_ui = { model = false } stops the
   -- one-time note telling the model a server needs a sign-in.

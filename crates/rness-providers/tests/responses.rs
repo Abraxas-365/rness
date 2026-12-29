@@ -6,8 +6,8 @@
 use rness_engine::session::projection::{ModelContext, ModelTurn};
 use rness_engine::turn::provider::{Provider, StepOutcome, StepRequest};
 use rness_protocol::events::*;
-use rness_providers::auth::openai::{CodexCredentialSource, CodexOAuthClient, STORE_KEY};
-use rness_providers::auth::{CredentialStore, Tokens};
+use rness_providers::auth::openai::{ChatGptFlow, CodexOAuthClient, STORE_KEY};
+use rness_providers::auth::{CredentialStore, OAuthSource, Tokens};
 use rness_providers::responses::ResponsesProvider;
 use serde_json::json;
 use tempfile::TempDir;
@@ -42,9 +42,12 @@ fn store_with_tokens(dir: &TempDir, access: &str) -> CredentialStore {
 }
 
 fn provider_for(server: &MockServer, store: CredentialStore) -> ResponsesProvider {
-    let source = CodexCredentialSource::new(store)
-        .with_oauth_client(CodexOAuthClient::with_base_url(&server.uri()));
-    ResponsesProvider::new(source, "gpt-5.5").with_base_url(server.uri())
+    let flow = ChatGptFlow::new(CodexOAuthClient::with_base_url(&server.uri()));
+    ResponsesProvider::chatgpt_with(
+        OAuthSource::new(store, std::sync::Arc::new(flow)),
+        "gpt-5.5",
+    )
+    .with_base_url(server.uri())
 }
 
 fn user_context(text: &str) -> ModelContext {

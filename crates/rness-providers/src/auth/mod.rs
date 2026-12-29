@@ -4,16 +4,22 @@
 //! so Pro/Max subscription auth works. Credentials persist through
 //! [`store::CredentialStore`] (`~/.rness/credentials.json`).
 
+pub mod declared;
+pub mod flow;
 pub mod github_copilot;
 pub mod openai;
+pub mod source;
 pub mod store;
 
 /// PKCE helpers (shared with MCP logins).
 pub use rness_oauth::pkce;
 
+use rness_oauth::callback::Loopback;
 use serde::Deserialize;
 use serde_json::json;
 
+use flow::{LoginEvent, LoginFlow, LoginIo, LoginOptions, Prompt};
+pub use source::OAuthSource;
 pub use store::{CredentialStore, Tokens};
 
 #[derive(Debug, thiserror::Error)]
@@ -324,161 +330,126 @@ impl OAuthClient {
 
 // -- login flow ------------------------------------------------------------
 
-/// Where the interactive login reports progress (CLI prints these).
-pub struct LoginPrompt {
-    /// Called with the authorize URL (after attempting to open a browser).
-    pub on_url: Box<dyn Fn(&str) + Send + Sync>,
+/// The Claude Pro/Max sign-in.
+pub struct AnthropicFlow {
+    client: OAuthClient,
 }
 
-/// Run the full PKCE login: local callback server → browser → code
-/// exchange → profile fetch → persist to `store`.
-pub async fn login(
-    config: OAuthConfig,
-    store: &CredentialStore,
-    prompt: &LoginPrompt,
-) -> Result<Tokens, AuthError> {
-    login_as(config, store, prompt, "anthropic").await
+impl Default for AnthropicFlow {
+    fn default() -> Self {
+        Self::new(OAuthClient::new(OAuthConfig::default()))
+    }
 }
 
-/// Like [`login`] but saves tokens under an arbitrary credential key
-/// (e.g. `"anthropic/work"` for a named account).
-pub async fn login_as(
-    config: OAuthConfig,
-    store: &CredentialStore,
-    prompt: &LoginPrompt,
-    credential_key: &str,
-) -> Result<Tokens, AuthError> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let verifier = pkce::code_verifier();
-    let challenge = pkce::code_challenge(&verifier);
-    let state = pkce::state();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| AuthError::OAuth(format!("callback listener: {e}")))?;
-    let port = listener.local_addr().map_err(TokensError::Io)?.port();
-    let redirect_uri = format!("http://localhost:{port}/callback");
-
-    let client = OAuthClient::new(config);
-    let url = client.authorize_url(&challenge, &state, &redirect_uri);
-    let _ = open::that(&url);
-    (prompt.on_url)(&url);
-
-    // Accept connections until we get the callback (browsers may probe
-    // with favicon requests first).
-    let (code, cb_state) = loop {
-        let (mut stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| AuthError::OAuth(format!("callback accept: {e}")))?;
-        let mut buf = vec![0u8; 8192];
-        let n = stream.read(&mut buf).await.map_err(TokensError::Io)?;
-        let request = String::from_utf8_lossy(&buf[..n]);
-        let Some(query) = parse_callback_query(&request) else {
-            let _ = stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n")
-                .await;
-            continue;
-        };
-
-        if let Some(err) = query_param(&query, "error") {
-            let desc = query_param(&query, "error_description").unwrap_or_default();
-            let _ = respond_html(&mut stream, "Authentication failed").await;
-            return Err(AuthError::OAuth(format!("{err}: {desc}")));
+#[async_trait::async_trait]
+impl LoginFlow for AnthropicFlow {
+    fn id(&self) -> &str {
+        "anthropic"
+    }
+    fn label(&self) -> &str {
+        "Claude"
+    }
+    fn check(&self, options: &LoginOptions) -> Result<(), AuthError> {
+        flow::refuse_enterprise(options)
+    }
+    async fn login(&self, io: &dyn LoginIo, options: &LoginOptions) -> Result<Tokens, AuthError> {
+        if options.manual {
+            self.manual_login(io).await
+        } else {
+            self.browser_login(io).await
         }
-        let code = query_param(&query, "code").unwrap_or_default();
-        let cb_state = query_param(&query, "state").unwrap_or_default();
-        if code.is_empty() {
-            let _ = respond_html(&mut stream, "No authorization code").await;
-            return Err(AuthError::OAuth("no authorization code received".into()));
-        }
-        let _ = respond_html(
-            &mut stream,
-            "Authentication successful! You can close this tab and return to the terminal.",
-        )
-        .await;
-        break (code, cb_state);
-    };
+    }
+    async fn refresh(&self, old: &Tokens) -> Result<Tokens, AuthError> {
+        self.client.refresh(&old.refresh_token, &old.scopes).await
+    }
+    fn describe(&self, tokens: &Tokens) -> Option<String> {
+        (!tokens.subscription_type.is_empty())
+            .then(|| format!("{} subscription", tokens.subscription_type))
+    }
+}
 
-    if cb_state != state {
-        return Err(AuthError::OAuth("state mismatch (possible CSRF)".into()));
+impl AnthropicFlow {
+    pub fn new(client: OAuthClient) -> Self {
+        Self { client }
     }
 
-    finish_login(
-        &client,
-        store,
-        credential_key,
-        &code,
-        &verifier,
-        &redirect_uri,
-        &state,
-    )
-    .await
-}
+    /// PKCE through the browser and a local callback.
+    async fn browser_login(&self, io: &dyn LoginIo) -> Result<Tokens, AuthError> {
+        let verifier = pkce::code_verifier();
+        let state = pkce::state();
+        let loopback = Loopback::bind(0, "/callback")
+            .await
+            .map_err(|e| AuthError::OAuth(format!("callback listener: {e}")))?;
+        let redirect_uri = format!("http://localhost:{}/callback", loopback.port());
+        let url =
+            self.client
+                .authorize_url(&pkce::code_challenge(&verifier), &state, &redirect_uri);
+        io.notify(LoginEvent::OpenUrl { url: &url });
+        let code = loopback
+            .wait(
+                "Authentication successful! You can close this tab and return to the terminal.",
+                &state,
+                flow::BROWSER_WAIT,
+            )
+            .await
+            .map_err(|e| AuthError::OAuth(e.to_string()))?
+            .code;
+        self.finish(&code, &verifier, &redirect_uri, &state).await
+    }
 
-/// Where the manual login reports progress (CLI prints these).
-pub struct ManualLoginPrompt {
-    /// Called once with the authorize URL to open in any browser.
-    pub on_url: Box<dyn Fn(&str) + Send + Sync>,
-    /// Called when a pasted line isn't this login's code, with why. `true`
-    /// reads the next line (a person at a terminal retries); `false` ends
-    /// the login with that reason (a relay or script gets a clear failure
-    /// instead of a login waiting for another line).
-    pub on_invalid: Box<dyn Fn(&str) -> bool + Send + Sync>,
-}
-
-/// The PKCE login without a browser or a local callback, for machines
-/// where neither works (containers, SSH): the person opens the URL
-/// anywhere, signs in, and the page shows `<code>#<state>`, which is read
-/// from `input` (one line; for a line that isn't this login's code,
-/// `on_invalid` decides between reading another and failing). End of
-/// input before a code is an error.
-pub async fn login_manual_as<R>(
-    config: OAuthConfig,
-    store: &CredentialStore,
-    prompt: &ManualLoginPrompt,
-    input: R,
-    credential_key: &str,
-) -> Result<Tokens, AuthError>
-where
-    R: tokio::io::AsyncBufRead + Unpin,
-{
-    use tokio::io::AsyncBufReadExt;
-
-    let verifier = pkce::code_verifier();
-    let challenge = pkce::code_challenge(&verifier);
-    let state = pkce::state();
-    let client = OAuthClient::new(config);
-    let url = client.manual_authorize_url(&challenge, &state);
-    (prompt.on_url)(&url);
-
-    let mut lines = input.lines();
-    let code = loop {
-        let Some(line) = lines.next_line().await.map_err(TokensError::Io)? else {
-            return Err(AuthError::OAuth("no authorization code entered".into()));
-        };
-        match pasted_code(&line, &state) {
-            Ok(Some(code)) => break code,
-            Ok(None) => {}
-            Err(why) => {
-                if !(prompt.on_invalid)(why) {
-                    return Err(AuthError::OAuth(why.into()));
-                }
+    /// PKCE without a browser or a local callback, for machines where
+    /// neither works (containers, SSH): the person opens the URL anywhere,
+    /// signs in, and pastes the `<code>#<state>` the page shows.
+    async fn manual_login(&self, io: &dyn LoginIo) -> Result<Tokens, AuthError> {
+        let verifier = pkce::code_verifier();
+        let state = pkce::state();
+        let url = self
+            .client
+            .manual_authorize_url(&pkce::code_challenge(&verifier), &state);
+        io.notify(LoginEvent::ShowUrl { url: &url });
+        let mut error = None;
+        let code = loop {
+            let prompt = Prompt {
+                message: "Paste the code the page shows here",
+                error,
+                ..Default::default()
+            };
+            let Some(line) = io.prompt(prompt).await? else {
+                return Err(AuthError::OAuth("no authorization code entered".into()));
+            };
+            match pasted_code(&line, &state) {
+                Ok(Some(code)) => break code,
+                Ok(None) => error = None,
+                Err(why) => error = Some(why),
             }
+        };
+        let redirect_uri = &self.client.config.manual_redirect_url;
+        self.finish(&code, &verifier, redirect_uri, &state).await
+    }
+
+    /// Exchange the code and fetch the profile (best effort).
+    async fn finish(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
+        state: &str,
+    ) -> Result<Tokens, AuthError> {
+        let mut tokens = self
+            .client
+            .exchange_code(code, verifier, redirect_uri, state)
+            .await?;
+        if let Ok(profile) = self.client.profile(&tokens.access_token).await {
+            if let Some(st) = profile["subscription_type"].as_str() {
+                tokens.subscription_type = st.to_string();
+            }
+            if let Some(rt) = profile["rate_limit_tier"].as_str() {
+                tokens.rate_limit_tier = rt.to_string();
+            }
+            tokens.extra.insert("profile".into(), profile);
         }
-    };
-    let redirect_uri = client.config.manual_redirect_url.clone();
-    finish_login(
-        &client,
-        store,
-        credential_key,
-        &code,
-        &verifier,
-        &redirect_uri,
-        &state,
-    )
-    .await
+        Ok(tokens)
+    }
 }
 
 /// The code in a pasted line `<code>#<state>` of the login whose state is
@@ -501,44 +472,6 @@ fn pasted_code(line: &str, state: &str) -> Result<Option<String>, &'static str> 
     Ok(Some(code.to_string()))
 }
 
-/// Exchange the code, fetch the profile (best effort) and save the tokens.
-async fn finish_login(
-    client: &OAuthClient,
-    store: &CredentialStore,
-    credential_key: &str,
-    code: &str,
-    verifier: &str,
-    redirect_uri: &str,
-    state: &str,
-) -> Result<Tokens, AuthError> {
-    let mut tokens = client
-        .exchange_code(code, verifier, redirect_uri, state)
-        .await?;
-
-    // Profile fetch is best-effort.
-    if let Ok(profile) = client.profile(&tokens.access_token).await {
-        if let Some(st) = profile["subscription_type"].as_str() {
-            tokens.subscription_type = st.to_string();
-        }
-        if let Some(rt) = profile["rate_limit_tier"].as_str() {
-            tokens.rate_limit_tier = rt.to_string();
-        }
-        tokens.extra.insert("profile".into(), profile);
-    }
-
-    store.save_tokens(credential_key, &tokens)?;
-    Ok(tokens)
-}
-
-// The redirect-leg helpers are shared with MCP logins (`rness-oauth`).
-pub(crate) use rness_oauth::callback::{
-    query_param, request_query as callback_query, respond_html,
-};
-
-fn parse_callback_query(request: &str) -> Option<String> {
-    callback_query(request, "/callback")
-}
-
 // -- credential resolution (per-request) -----------------------------------
 
 /// A resolved credential, ready to attach to a request.
@@ -553,107 +486,78 @@ pub enum Credential {
 /// Resolves credentials per request: env var > stored API key > stored
 /// OAuth tokens (refreshing when near expiry).
 pub struct CredentialSource {
-    store: CredentialStore,
-    oauth_key: Option<String>,
-    client: OAuthClient,
-    refresh_lock: tokio::sync::Mutex<()>,
+    oauth: OAuthSource,
+    oauth_only: bool,
 }
 
 impl CredentialSource {
     pub fn new(store: CredentialStore) -> Self {
         Self {
-            store,
-            oauth_key: None,
-            client: OAuthClient::new(OAuthConfig::default()),
-            refresh_lock: tokio::sync::Mutex::new(()),
+            oauth: OAuthSource::new(store, std::sync::Arc::new(AnthropicFlow::default())),
+            oauth_only: false,
         }
     }
 
     /// Override the OAuth client (tests: point the token endpoint at a mock).
     pub fn with_oauth_client(mut self, client: OAuthClient) -> Self {
-        self.client = client;
+        self.oauth = self
+            .oauth
+            .with_flow(std::sync::Arc::new(AnthropicFlow::new(client)));
         self
     }
 
     pub fn store(&self) -> &CredentialStore {
-        &self.store
+        self.oauth.store()
     }
 
+    /// Use only the OAuth tokens of the store entry `credential`.
     pub fn oauth_only(mut self, credential: String) -> Self {
-        self.oauth_key = Some(credential);
+        self.oauth = self.oauth.with_key(credential);
+        self.oauth_only = true;
         self
     }
 
-    fn token_key(&self) -> &str {
-        self.oauth_key.as_deref().unwrap_or("anthropic")
-    }
-
     pub async fn resolve(&self) -> Result<Credential, AuthError> {
-        if self.oauth_key.is_none() {
+        if !self.oauth_only {
             if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
                 if !key.is_empty() {
                     return Ok(Credential::ApiKey(key));
                 }
             }
-            if let Some(key) = self.store.api_key("anthropic")? {
+            if let Some(key) = self.store().api_key("anthropic")? {
                 return Ok(Credential::ApiKey(key));
             }
         }
-        if let Some(tokens) = self.store.tokens(self.token_key())? {
-            if !tokens.access_token.is_empty() {
-                let tokens =
-                    if tokens.is_expired(REFRESH_BUFFER_SECS) && !tokens.refresh_token.is_empty() {
-                        self.refresh(tokens).await?
-                    } else {
-                        tokens
-                    };
-                return Ok(Credential::OAuth(tokens.access_token));
-            }
-        }
-        Err(AuthError::NoCredentials)
+        let tokens = self.oauth.resolve().await?;
+        Ok(Credential::OAuth(tokens.access_token))
     }
 
     /// Force-refresh after a 401. Returns the new credential, or the
     /// original error if refresh is impossible.
     pub async fn handle_unauthorized(&self) -> Result<Credential, AuthError> {
-        let tokens = self
-            .store
-            .tokens(self.token_key())?
-            .filter(|t| !t.refresh_token.is_empty())
-            .ok_or(AuthError::NoCredentials)?;
-        let refreshed = self.refresh(tokens).await?;
-        Ok(Credential::OAuth(refreshed.access_token))
-    }
-
-    async fn refresh(&self, old: Tokens) -> Result<Tokens, AuthError> {
-        // Lock order: in-process mutex, then the cross-process lease.
-        let _guard = self.refresh_lock.lock().await;
-        refresh_shared(&self.store, self.token_key(), old, |old| async move {
-            let mut new = self.client.refresh(&old.refresh_token, &old.scopes).await?;
-            // Preserve fields the refresh response does not return. In
-            // particular, an OAuth server may not rotate refresh tokens on
-            // every grant.
-            if new.refresh_token.is_empty() {
-                new.refresh_token = old.refresh_token.clone();
-            }
-            if new.subscription_type.is_empty() {
-                new.subscription_type = old.subscription_type;
-            }
-            if new.rate_limit_tier.is_empty() {
-                new.rate_limit_tier = old.rate_limit_tier;
-            }
-            for (k, v) in old.extra {
-                new.extra.entry(k).or_insert(v);
-            }
-            Ok(new)
-        })
-        .await
+        let tokens = self.oauth.handle_unauthorized().await?;
+        Ok(Credential::OAuth(tokens.access_token))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::flow::{sign_in, tests::FakeIo};
     use super::*;
+
+    fn manual() -> LoginOptions {
+        LoginOptions {
+            manual: true,
+            ..Default::default()
+        }
+    }
+
+    /// The `state` of the first address shown.
+    fn shown_state(io: &FakeIo) -> String {
+        let url = reqwest::Url::parse(&io.shown.lock().unwrap()[0]).unwrap();
+        let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
+        state.into_owned()
+    }
 
     #[test]
     fn authorize_url_contains_pkce_params() {
@@ -843,63 +747,34 @@ mod tests {
             },
             ..Default::default()
         };
-        let shown = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let invalid = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let (s, i) = (shown.clone(), invalid.clone());
-        let prompt = ManualLoginPrompt {
-            on_url: Box::new(move |url| *s.lock().unwrap() = url.to_string()),
-            on_invalid: Box::new(move |why| {
-                i.lock().unwrap().push(why.to_string());
-                true
-            }),
+        // The person pastes after seeing the URL, with a wrong line first.
+        let pasted = std::sync::Mutex::new(Vec::new());
+        let io = FakeIo {
+            answer: Some(Box::new(move |io| {
+                let mut pasted = pasted.lock().unwrap();
+                pasted.push(());
+                if pasted.len() == 1 {
+                    return Some("abc".into());
+                }
+                Some(format!("the-code#{}", shown_state(io)))
+            })),
+            ..Default::default()
         };
-        // The person pastes after seeing the URL: feed stdin through a pipe
-        // once it was shown, with a wrong line first.
-        let (mut writer, reader) = tokio::io::duplex(1024);
-        let feeder = {
-            let shown = shown.clone();
-            tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                let state = loop {
-                    let url = shown.lock().unwrap().clone();
-                    if !url.is_empty() {
-                        let parsed = reqwest::Url::parse(&url).unwrap();
-                        break parsed
-                            .query_pairs()
-                            .find(|(k, _)| k == "state")
-                            .unwrap()
-                            .1
-                            .into_owned();
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                };
-                writer.write_all(b"abc\n").await.unwrap();
-                writer
-                    .write_all(format!("the-code#{state}\n").as_bytes())
-                    .await
-                    .unwrap();
-                state
-            })
-        };
-        let tokens = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            login_manual_as(
-                config,
-                &store,
-                &prompt,
-                tokio::io::BufReader::new(reader),
-                "anthropic",
-            ),
+        let tokens = sign_in(
+            &AnthropicFlow::new(OAuthClient::new(config)),
+            &io,
+            &manual(),
+            &store,
+            None,
         )
         .await
-        .unwrap()
         .unwrap();
-        let state = feeder.await.unwrap();
+        let state = shown_state(&io);
         assert_eq!(tokens.access_token, "at1");
         let saved = store.tokens("anthropic").unwrap().unwrap();
         assert_eq!(saved.access_token, "at1");
         assert_eq!(saved.refresh_token, "rt1");
-        assert_eq!(invalid.lock().unwrap().len(), 1);
+        assert_eq!(io.errors.lock().unwrap().len(), 1);
         let body = body.await.unwrap();
         assert_eq!(body["grant_type"], "authorization_code");
         assert_eq!(body["code"], "the-code");
@@ -912,47 +787,16 @@ mod tests {
     async fn manual_login_without_a_code_fails_and_saves_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let store = CredentialStore::new(dir.path().join("credentials.json"));
-        let prompt = ManualLoginPrompt {
-            on_url: Box::new(|_| {}),
-            on_invalid: Box::new(|_| true),
-        };
-        let err = login_manual_as(
-            OAuthConfig::default(),
+        let err = sign_in(
+            &AnthropicFlow::default(),
+            &FakeIo::default(),
+            &manual(),
             &store,
-            &prompt,
-            tokio::io::BufReader::new(&b"\nnope\n"[..]),
-            "anthropic",
+            None,
         )
         .await
         .unwrap_err();
         assert!(err.to_string().contains("no authorization code"), "{err}");
         assert!(store.tokens("anthropic").unwrap().is_none());
-
-        // A caller that doesn't retry fails on the first wrong line, with why.
-        let prompt = ManualLoginPrompt {
-            on_url: Box::new(|_| {}),
-            on_invalid: Box::new(|_| false),
-        };
-        let err = login_manual_as(
-            OAuthConfig::default(),
-            &store,
-            &prompt,
-            tokio::io::BufReader::new(&b"abc#other\nnever-read#x\n"[..]),
-            "anthropic",
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("another sign-in"), "{err}");
-        assert!(store.tokens("anthropic").unwrap().is_none());
-    }
-
-    #[test]
-    fn callback_query_parsing() {
-        let req = "GET /callback?code=abc%2F1&state=xyz HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        let q = parse_callback_query(req).unwrap();
-        assert_eq!(query_param(&q, "code").unwrap(), "abc/1");
-        assert_eq!(query_param(&q, "state").unwrap(), "xyz");
-        assert!(query_param(&q, "error").is_none());
-        assert!(parse_callback_query("GET /favicon.ico HTTP/1.1\r\n\r\n").is_none());
     }
 }

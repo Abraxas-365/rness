@@ -201,6 +201,7 @@ impl LuaRuntime {
         )?;
         let rness: Table = self.lua.globals().get("rness")?;
         install_image_reader(&self.lua, &rness, config.image_reader.clone())?;
+        self.lua.set_app_data(config.login_flows.clone());
         let models: Table = rness.get("models")?;
         let registry = config.models.clone();
         models.set(
@@ -307,6 +308,7 @@ impl LuaRuntime {
         questions: std::sync::Arc<rness_engine::questions::Questions>,
     ) -> Result<(), LuaError> {
         self.questions = Some(questions.clone());
+        self.lua.set_app_data(questions.clone());
         for (spec, _) in self.tools.values_mut() {
             if let Some(plan) = &mut spec.plan {
                 if !std::sync::Arc::ptr_eq(&plan.questions, &questions) {
@@ -1843,6 +1845,7 @@ impl LuaRuntime {
         crate::api::session::install(&self.lua, &rness, sessions.clone(), rt.clone())?;
         crate::api::task::set_runtime(&self.lua, rt.clone());
         crate::api::llm::install(&self.lua, &rness, sessions.clone())?;
+        crate::api::auth::install(&self.lua, &rness, sessions.clone())?;
         crate::api::subagents::install(&self.lua, &rness, subagents, sessions, rt.clone())?;
         // Before mcp::install moves `registry`: the permission relay races
         // the local approval answerer through the same seam.

@@ -10,18 +10,76 @@ use std::sync::Arc;
 use rness_engine::turn::provider::Provider;
 
 use crate::anthropic::AnthropicProvider;
-use crate::auth::{CredentialSource, CredentialStore};
+use crate::auth::flow::{is_secure_url, LoginFlow, LoginFlows};
+use crate::auth::{CredentialSource, CredentialStore, OAuthSource};
 use crate::openai::OpenAiProvider;
+use crate::responses::ResponsesProvider;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Anthropic,
     OpenAiCompatible,
+    /// `POST {base_url}/responses`.
+    OpenAiResponses,
     /// ChatGPT-backend Responses API (subscription OAuth, no API key).
     ChatGptResponses,
     /// GitHub Copilot (device-flow OAuth): Messages, Responses or Chat
     /// Completions per model, chosen from Copilot's model list.
     GitHubCopilot,
+}
+
+impl Kind {
+    /// The `protocol` of a provider declaration.
+    pub fn parse(protocol: &str) -> Option<Self> {
+        Some(match protocol {
+            "openai-chat" => Self::OpenAiCompatible,
+            "openai-responses" => Self::OpenAiResponses,
+            "anthropic" => Self::Anthropic,
+            "chatgpt-responses" => Self::ChatGptResponses,
+            "github-copilot" => Self::GitHubCopilot,
+            _ => return None,
+        })
+    }
+
+    /// The built-in sign-in this transport is made for. Its requests carry
+    /// that service's own headers, so no other sign-in fits.
+    fn builtin_flow(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => Some("anthropic"),
+            Self::ChatGptResponses => Some(crate::auth::openai::STORE_KEY),
+            Self::GitHubCopilot => Some(crate::auth::github_copilot::STORE_KEY),
+            Self::OpenAiCompatible | Self::OpenAiResponses => None,
+        }
+    }
+}
+
+/// Check the OAuth strategy of a route and find the sign-in that owns the
+/// store entry `credential`. Transports tied to one service accept any
+/// entry name (it only selects tokens); the generic ones send a declared
+/// sign-in's token, and only over a protected connection.
+pub fn oauth_flow(
+    route: &Route,
+    flows: &LoginFlows,
+    credential: &str,
+) -> Result<Arc<dyn LoginFlow>, String> {
+    let id = credential.split('/').next().unwrap_or(credential);
+    if let Some(builtin) = route.kind.builtin_flow() {
+        if flows.declared(id).is_some() {
+            return Err(format!(
+                "oauth sign-in '{id}' works with protocols openai-chat and openai-responses only"
+            ));
+        }
+        return flows.get(builtin).ok_or("unknown sign-in".into());
+    }
+    let flow = flows.declared(id).ok_or_else(|| {
+        format!(
+            "no oauth sign-in '{id}': declare it with auth = {{ oauth = {{ id = \"{id}\", … }} }}"
+        )
+    })?;
+    if !route.base_url.as_deref().is_some_and(is_secure_url) {
+        return Err("base_url must be https (or http on this machine) to send OAuth tokens".into());
+    }
+    Ok(flow)
 }
 
 /// Cache TTL preference for Anthropic prompt caching.
@@ -177,6 +235,10 @@ pub fn build_with_api_key(
                     .with_stream_idle_timeout(route.stream_idle_timeout),
             ))
         }
+        Kind::OpenAiResponses => {
+            let provider = ResponsesProvider::with_api_key(key, responses_url(route)?, model);
+            Ok(Arc::new(finish_responses(route, provider)?))
+        }
         Kind::ChatGptResponses => {
             Err("ChatGPT subscription transport requires OAuth, not an API key".into())
         }
@@ -192,10 +254,12 @@ pub fn build_with_oauth(
     model: &str,
     store: CredentialStore,
     credential: String,
+    flows: &LoginFlows,
 ) -> Result<Arc<dyn Provider>, String> {
     if credential.is_empty() {
         return Err("OAuth credential name must not be empty".into());
     }
+    let flow = oauth_flow(route, flows, &credential)?;
     if let Some(url) = &route.base_url {
         validate_base_url(url)?;
     }
@@ -218,9 +282,22 @@ pub fn build_with_oauth(
             ))
         }
         Kind::ChatGptResponses => {
-            let source =
-                crate::auth::openai::CodexCredentialSource::new(store).with_credential(credential);
-            let mut provider = crate::responses::ResponsesProvider::new(source, model);
+            let source = OAuthSource::new(store, flow).with_key(credential);
+            let mut provider = ResponsesProvider::chatgpt_with(source, model);
+            if let Some(url) = &route.base_url {
+                provider = provider.with_base_url(url.trim_end_matches('/'));
+            }
+            Ok(Arc::new(finish_responses(route, provider)?))
+        }
+        Kind::GitHubCopilot => Ok(Arc::new(copilot_provider(route, model, store, credential)?)),
+        Kind::OpenAiResponses => {
+            let source = OAuthSource::new(store, flow).with_key(credential);
+            let provider = ResponsesProvider::with_oauth(source, responses_url(route)?, model);
+            Ok(Arc::new(finish_responses(route, provider)?))
+        }
+        Kind::OpenAiCompatible => {
+            let source = OAuthSource::new(store, flow).with_key(credential);
+            let mut provider = OpenAiProvider::with_oauth(source, model);
             if let Some(url) = &route.base_url {
                 provider = provider.with_base_url(url.trim_end_matches('/'));
             }
@@ -231,11 +308,24 @@ pub fn build_with_oauth(
                     .with_stream_idle_timeout(route.stream_idle_timeout),
             ))
         }
-        Kind::GitHubCopilot => Ok(Arc::new(copilot_provider(route, model, store, credential)?)),
-        Kind::OpenAiCompatible => {
-            Err("OAuth is not implemented for generic OpenAI chat connections".into())
-        }
     }
+}
+
+fn responses_url(route: &Route) -> Result<&str, String> {
+    let url = route.base_url.as_deref();
+    Ok(url
+        .ok_or("openai-responses needs a base_url")?
+        .trim_end_matches('/'))
+}
+
+fn finish_responses(
+    route: &Route,
+    provider: ResponsesProvider,
+) -> Result<ResponsesProvider, String> {
+    Ok(provider
+        .with_headers(route.headers.clone())
+        .map_err(|e| e.to_string())?
+        .with_stream_idle_timeout(route.stream_idle_timeout))
 }
 
 fn copilot_provider(
@@ -383,8 +473,7 @@ pub fn build(
         Kind::ChatGptResponses => {
             // Subscription OAuth only — tokens resolve per request with
             // refresh; no API key path.
-            let source = crate::auth::openai::CodexCredentialSource::new(store);
-            let mut provider = crate::responses::ResponsesProvider::new(source, model);
+            let mut provider = ResponsesProvider::chatgpt(store, model);
             if let Some(url) = &route.base_url {
                 provider = provider.with_base_url(url.clone());
             }
@@ -403,6 +492,16 @@ pub fn build(
             )
             .map_err(RouteError::Provider)?,
         )),
+        Kind::OpenAiResponses => {
+            let credential = route.credential.as_deref().unwrap_or(name);
+            let key =
+                api_key_for(&store, credential)?.ok_or_else(|| RouteError::NoCredentials {
+                    route: name.to_string(),
+                    env: env_var_for(credential),
+                    credential: credential.to_string(),
+                })?;
+            build_with_api_key(route, &model, key).map_err(RouteError::Provider)
+        }
         Kind::OpenAiCompatible => {
             let key = match &route.credential {
                 Some(credential) => {

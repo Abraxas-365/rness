@@ -9,8 +9,10 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{callback_query, pkce, query_param, respond_html, AuthError, LoginPrompt, TokensError};
-use crate::auth::{CredentialStore, Tokens};
+use rness_oauth::callback::Loopback;
+
+use super::flow::{LoginEvent, LoginFlow, LoginIo, LoginOptions, BROWSER_WAIT};
+use super::{pkce, AuthError, Tokens};
 
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const ISSUER: &str = "https://auth.openai.com";
@@ -25,9 +27,6 @@ pub const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 
 /// The provider key these tokens are stored under.
 pub const STORE_KEY: &str = "openai-chatgpt";
-
-/// Refresh when within this many seconds of expiry.
-pub const REFRESH_BUFFER_SECS: i64 = 300;
 
 // -- token endpoint client -------------------------------------------------
 
@@ -200,188 +199,74 @@ impl CodexOAuthClient {
 
 // -- login flow ------------------------------------------------------------
 
-/// Run the browser PKCE login on the registered port and persist tokens
-/// under [`STORE_KEY`].
-pub async fn login(store: &CredentialStore, prompt: &LoginPrompt) -> Result<Tokens, AuthError> {
-    login_as(store, prompt, STORE_KEY).await
-}
-
-/// Like [`login`] but saves tokens under an arbitrary credential key
-/// (e.g. `"openai-chatgpt/work"` for a named account).
-pub async fn login_as(
-    store: &CredentialStore,
-    prompt: &LoginPrompt,
-    credential_key: &str,
-) -> Result<Tokens, AuthError> {
-    login_with(CodexOAuthClient::default(), store, prompt, credential_key).await
-}
-
-pub async fn login_with(
+/// The ChatGPT Plus/Pro sign-in: browser PKCE on the registered port.
+#[derive(Default)]
+pub struct ChatGptFlow {
     client: CodexOAuthClient,
-    store: &CredentialStore,
-    prompt: &LoginPrompt,
-    credential_key: &str,
-) -> Result<Tokens, AuthError> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+}
 
-    let verifier = pkce::code_verifier();
-    let challenge = pkce::code_challenge(&verifier);
-    let state = pkce::state();
+impl ChatGptFlow {
+    pub fn new(client: CodexOAuthClient) -> Self {
+        Self { client }
+    }
+}
 
-    // The redirect URI is registered for this exact port — no ephemeral
-    // port here (unlike the Anthropic flow).
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", CALLBACK_PORT))
-        .await
-        .map_err(|e| {
-            AuthError::OAuth(format!(
-                "cannot listen on localhost:{CALLBACK_PORT} (is another login or Codex CLI \
-                 running?): {e}"
-            ))
-        })?;
-    let redirect_uri = format!("http://localhost:{CALLBACK_PORT}{CALLBACK_PATH}");
-
-    let url = client.authorize_url(&challenge, &state, &redirect_uri);
-    let _ = open::that(&url);
-    (prompt.on_url)(&url);
-
-    let (code, cb_state) = loop {
-        let (mut stream, _) = listener
-            .accept()
+#[async_trait::async_trait]
+impl LoginFlow for ChatGptFlow {
+    fn id(&self) -> &str {
+        STORE_KEY
+    }
+    fn aliases(&self) -> &[&str] {
+        &["chatgpt", "openai"]
+    }
+    fn label(&self) -> &str {
+        "ChatGPT"
+    }
+    async fn login(&self, io: &dyn LoginIo, _: &LoginOptions) -> Result<Tokens, AuthError> {
+        let verifier = pkce::code_verifier();
+        let state = pkce::state();
+        // The redirect URI is registered for this exact port: no ephemeral
+        // port here (unlike the Anthropic flow).
+        let loopback = Loopback::bind(CALLBACK_PORT, CALLBACK_PATH)
             .await
-            .map_err(|e| AuthError::OAuth(format!("callback accept: {e}")))?;
-        let mut buf = vec![0u8; 8192];
-        let n = stream.read(&mut buf).await.map_err(TokensError::Io)?;
-        let request = String::from_utf8_lossy(&buf[..n]);
-        let Some(query) = callback_query(&request, CALLBACK_PATH) else {
-            let _ = stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n")
-                .await;
-            continue;
-        };
-
-        if let Some(err) = query_param(&query, "error") {
-            let desc = query_param(&query, "error_description").unwrap_or_default();
-            let _ = respond_html(&mut stream, "Authentication failed").await;
-            return Err(AuthError::OAuth(format!("{err}: {desc}")));
-        }
-        let code = query_param(&query, "code").unwrap_or_default();
-        let cb_state = query_param(&query, "state").unwrap_or_default();
-        if code.is_empty() {
-            let _ = respond_html(&mut stream, "No authorization code").await;
-            return Err(AuthError::OAuth("no authorization code received".into()));
-        }
-        let _ = respond_html(
-            &mut stream,
-            "Signed in with ChatGPT! You can close this tab and return to the terminal.",
-        )
-        .await;
-        break (code, cb_state);
-    };
-
-    if cb_state != state {
-        return Err(AuthError::OAuth("state mismatch (possible CSRF)".into()));
+            .map_err(|e| {
+                AuthError::OAuth(format!(
+                    "cannot listen on localhost:{CALLBACK_PORT} (is another login or Codex CLI \
+                     running?): {e}"
+                ))
+            })?;
+        let redirect_uri = format!("http://localhost:{CALLBACK_PORT}{CALLBACK_PATH}");
+        let url =
+            self.client
+                .authorize_url(&pkce::code_challenge(&verifier), &state, &redirect_uri);
+        io.notify(LoginEvent::OpenUrl { url: &url });
+        let code = loopback
+            .wait(
+                "Signed in with ChatGPT! You can close this tab and return to the terminal.",
+                &state,
+                BROWSER_WAIT,
+            )
+            .await
+            .map_err(|e| AuthError::OAuth(e.to_string()))?
+            .code;
+        let response = self
+            .client
+            .exchange_code(&code, &verifier, &redirect_uri)
+            .await?;
+        Ok(response.into_tokens())
     }
-
-    let tokens = client
-        .exchange_code(&code, &verifier, &redirect_uri)
-        .await?
-        .into_tokens();
-    store.save_tokens(credential_key, &tokens)?;
-    Ok(tokens)
-}
-
-// -- credential resolution (per-request) -----------------------------------
-
-/// Per-request token source: stored tokens, refreshed near expiry,
-/// refresh deduplicated across concurrent steps.
-pub struct CodexCredentialSource {
-    store: CredentialStore,
-    credential: String,
-    client: CodexOAuthClient,
-    refresh_lock: tokio::sync::Mutex<()>,
-}
-
-/// What a Responses request needs to authenticate.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CodexCredential {
-    pub access_token: String,
-    pub account_id: Option<String>,
-}
-
-impl CodexCredentialSource {
-    pub fn new(store: CredentialStore) -> Self {
-        Self {
-            store,
-            credential: STORE_KEY.into(),
-            client: CodexOAuthClient::default(),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        }
+    async fn refresh(&self, old: &Tokens) -> Result<Tokens, AuthError> {
+        Ok(self.client.refresh(&old.refresh_token).await?.into_tokens())
     }
-
-    /// Override the OAuth client (tests: point at a mock token endpoint).
-    pub fn with_oauth_client(mut self, client: CodexOAuthClient) -> Self {
-        self.client = client;
-        self
-    }
-
-    pub fn with_credential(mut self, credential: String) -> Self {
-        self.credential = credential;
-        self
-    }
-
-    pub async fn resolve(&self) -> Result<CodexCredential, AuthError> {
-        let tokens = self
-            .store
-            .tokens(&self.credential)?
-            .filter(|t| !t.access_token.is_empty())
-            .ok_or(AuthError::NoCredentials)?;
-        let tokens = if tokens.is_expired(REFRESH_BUFFER_SECS) && !tokens.refresh_token.is_empty() {
-            self.refresh(tokens).await?
-        } else {
-            tokens
-        };
-        Ok(credential_of(&tokens))
-    }
-
-    /// Force-refresh after a 401.
-    pub async fn handle_unauthorized(&self) -> Result<CodexCredential, AuthError> {
-        let tokens = self
-            .store
-            .tokens(&self.credential)?
-            .filter(|t| !t.refresh_token.is_empty())
-            .ok_or(AuthError::NoCredentials)?;
-        Ok(credential_of(&self.refresh(tokens).await?))
-    }
-
-    async fn refresh(&self, old: Tokens) -> Result<Tokens, AuthError> {
-        // Lock order: in-process mutex, then the cross-process lease.
-        let _guard = self.refresh_lock.lock().await;
-        super::refresh_shared(&self.store, &self.credential, old, |old| async move {
-            let mut new = self.client.refresh(&old.refresh_token).await?.into_tokens();
-            if new.refresh_token.is_empty() {
-                new.refresh_token = old.refresh_token;
-            }
-            // Preserve fields the refresh response doesn't return (accountId,
-            // email live in extra).
-            for (k, v) in old.extra {
-                new.extra.entry(k).or_insert(v);
-            }
-            Ok(new)
-        })
-        .await
-    }
-}
-
-fn credential_of(tokens: &Tokens) -> CodexCredential {
-    CodexCredential {
-        access_token: tokens.access_token.clone(),
-        account_id: account_id(tokens).map(String::from),
+    fn describe(&self, tokens: &Tokens) -> Option<String> {
+        Some(tokens.extra.get("email")?.as_str()?.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::{CredentialStore, OAuthSource};
 
     fn fake_jwt(payload: serde_json::Value) -> String {
         use base64::Engine as _;
@@ -405,8 +290,10 @@ mod tests {
         let base = super::super::tests::stalling_endpoint().await;
         let client = CodexOAuthClient::with_base_url(&base)
             .with_request_timeout(std::time::Duration::from_millis(300));
-        let source =
-            CodexCredentialSource::new(CredentialStore::new(&path)).with_oauth_client(client);
+        let source = OAuthSource::new(
+            CredentialStore::new(&path),
+            std::sync::Arc::new(ChatGptFlow::new(client)),
+        );
         let err = tokio::time::timeout(std::time::Duration::from_secs(10), source.resolve())
             .await
             .expect("refresh must not hang on a stalled endpoint")

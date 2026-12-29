@@ -259,6 +259,29 @@ impl Questions {
         }
         removed
     }
+    /// Ask `session`'s person one question on behalf of a command. `None`
+    /// when they dismiss it.
+    pub async fn ask_one(
+        &self,
+        session: &str,
+        question: Question,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Answer>, String> {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let request = Request {
+            session: session.into(),
+            call: format!("command-question-{call}"),
+            questions: vec![question],
+        };
+        match self.ask_presented(request, cancel).await {
+            Ok((output, _)) => serde_json::from_str::<Answers>(&output)
+                .map(|mut answers| answers.answers.pop())
+                .map_err(|e| e.to_string()),
+            Err((_, "dismissed_or_disconnected")) => Ok(None),
+            Err((error, _)) => Err(error),
+        }
+    }
     pub(crate) async fn ask(
         &self,
         request: Request,

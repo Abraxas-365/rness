@@ -304,6 +304,21 @@ impl CredentialStore {
         })
     }
 
+    /// Forget the OAuth tokens of `provider`, keeping an API key stored
+    /// under the same name. `false` when there were none.
+    pub fn delete_tokens(&self, provider: &str) -> Result<bool, TokensError> {
+        let mut removed = false;
+        self.update(|data| {
+            if let Some(entry) = data.providers.get_mut(provider) {
+                removed = entry.oauth_tokens.take().is_some();
+                if entry.api_key.is_empty() && entry.extra.is_empty() {
+                    data.providers.remove(provider);
+                }
+            }
+        })?;
+        Ok(removed)
+    }
+
     /// Providers with any stored credential, sorted.
     pub fn list(&self) -> Result<Vec<String>, TokensError> {
         let mut v: Vec<_> = self.read()?.providers.keys().cloned().collect();
@@ -315,6 +330,24 @@ impl CredentialStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_tokens_keeps_an_api_key_of_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path().join("credentials.json"));
+        let tokens = Tokens {
+            access_token: "at".into(),
+            ..Default::default()
+        };
+        store.save_tokens("anthropic", &tokens).unwrap();
+        store.save_tokens("acme", &tokens).unwrap();
+        store.save_api_key("anthropic", "sk").unwrap();
+        assert!(store.delete_tokens("anthropic").unwrap());
+        assert!(!store.delete_tokens("anthropic").unwrap());
+        assert_eq!(store.api_key("anthropic").unwrap().unwrap(), "sk");
+        assert!(store.delete_tokens("acme").unwrap());
+        assert_eq!(store.list().unwrap(), ["anthropic"]);
+    }
 
     #[test]
     fn roundtrip_preserves_unknown_fields() {

@@ -66,6 +66,8 @@ pub struct StartupConfig {
     pub colorscheme: Option<String>,
     pub models: ModelRegistry,
     pub providers: BTreeMap<String, ProviderDeclaration>,
+    /// Built-in sign-ins plus those declared by `providers`.
+    pub login_flows: rness_providers::auth::flow::LoginFlows,
     pub stream_idle_timeouts: BTreeMap<String, u64>,
     /// Per-provider cache TTL override ("5m" or "1h"). Absent = auto.
     pub cache_ttls: BTreeMap<String, String>,
@@ -631,13 +633,58 @@ fn deserialize_provider_headers<'de, D: serde::Deserializer<'de>>(
     })
 }
 
-#[derive(Clone, serde::Deserialize)]
-#[serde(untagged)]
+#[derive(Clone)]
 pub enum ProviderAuth {
     Disabled(bool),
-    Store { credential: String },
-    Env { env: String },
-    OAuth { oauth: String },
+    Store {
+        credential: String,
+    },
+    Env {
+        env: String,
+    },
+    /// The credential-store entry of an OAuth sign-in. `declared` when the
+    /// sign-in is described right here instead of being a built-in one.
+    OAuth {
+        oauth: String,
+        declared: Option<Box<rness_providers::auth::declared::OAuthDeclaration>>,
+    },
+}
+
+impl<'de> serde::Deserialize<'de> for ProviderAuth {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use rness_providers::auth::declared::OAuthDeclaration;
+        use serde::de::Error;
+        use serde_json::Value;
+        let value = Value::deserialize(deserializer)?;
+        if let Value::Bool(enabled) = value {
+            return Ok(Self::Disabled(enabled));
+        }
+        let name = |key: &str| value[key].as_str().map(String::from);
+        if let Some(credential) = name("credential") {
+            return Ok(Self::Store { credential });
+        }
+        if let Some(env) = name("env") {
+            return Ok(Self::Env { env });
+        }
+        if let Some(oauth) = name("oauth") {
+            return Ok(Self::OAuth {
+                oauth,
+                declared: None,
+            });
+        }
+        if value["oauth"].is_object() {
+            let spec = OAuthDeclaration::deserialize(&value["oauth"])
+                .map_err(|e| D::Error::custom(format!("auth.oauth: {e}")))?;
+            return Ok(Self::OAuth {
+                oauth: spec.id.clone(),
+                declared: Some(Box::new(spec)),
+            });
+        }
+        Err(D::Error::custom(
+            "auth must be false or a table with env or credential (a string) \
+             or oauth (a string or a table)",
+        ))
+    }
 }
 
 /// Monitor-only options ride the existing messagebox configuration broadcast.
@@ -1281,7 +1328,7 @@ pub fn evaluate(
     providers.set(
         "register",
         lua.create_function(move |lua, (name, value): (String, Table)| {
-            let declaration: ProviderDeclaration =
+            let mut declaration: ProviderDeclaration =
                 lua.from_value_guarded(mlua::Value::Table(value))?;
             if name.is_empty() || name.contains('/') {
                 return Err(mlua::Error::runtime("invalid provider name"));
@@ -1294,6 +1341,19 @@ pub fn evaluate(
             let mut s = s.lock().unwrap();
             if s.providers.contains_key(&name) {
                 return Err(mlua::Error::runtime("duplicate provider"));
+            }
+            if let ProviderAuth::OAuth {
+                oauth,
+                declared: Some(spec),
+            } = &mut declaration.auth
+            {
+                if spec.id.is_empty() {
+                    spec.id.clone_from(&name);
+                    oauth.clone_from(&name);
+                }
+                s.login_flows
+                    .declare(spec.as_ref().clone())
+                    .map_err(|e| mlua::Error::runtime(format!("provider '{name}': {e}")))?;
             }
             s.providers.insert(name, declaration);
             Ok(())
@@ -2118,6 +2178,50 @@ mod tests {
     }
 
     #[test]
+    fn providers_can_declare_their_own_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("init.lua");
+        let source = |oauth: &str| {
+            format!(
+                r#"for _, name in ipairs {{ "acme", "acme-fast" }} do
+                  rness.providers.register(name, {{
+                    protocol = "openai-chat", base_url = "https://api.acme.test/v1",
+                    auth = {{ oauth = {{ flow = "device", client_id = "c",
+                      device_url = "https://acme.test/device",
+                      token_url = "https://acme.test/token", {oauth} }} }},
+                  }})
+                end"#
+            )
+        };
+        let entry = |config: &StartupConfig, name: &str| match &config.providers[name].auth {
+            ProviderAuth::OAuth { oauth, .. } => oauth.clone(),
+            _ => panic!("not oauth"),
+        };
+        // Without an id each provider has a sign-in of its own name.
+        std::fs::write(&path, source("")).unwrap();
+        let config = load(&path).unwrap();
+        assert_eq!(entry(&config, "acme-fast"), "acme-fast");
+        assert!(config.login_flows.declared("acme").is_some());
+        // The same id and settings: one sign-in for both.
+        std::fs::write(&path, source(r#"id = "acme", label = "Acme""#)).unwrap();
+        let config = load(&path).unwrap();
+        assert_eq!(entry(&config, "acme-fast"), "acme");
+        assert_eq!(config.login_flows.get("acme").unwrap().label(), "Acme");
+        assert!(config.login_flows.get("acme-fast").is_none());
+
+        for (oauth, why) in [
+            (r#"id = "acme", scope = name"#, "declared twice"),
+            (r#"id = "chatgpt""#, "built-in"),
+            (r#"client_secret = "s""#, "unknown field `client_secret`"),
+            ("login = function() end", "function"),
+        ] {
+            std::fs::write(&path, source(oauth)).unwrap();
+            let error = load(&path).err().expect(oauth).to_string();
+            assert!(error.contains(why), "{oauth}: {error}");
+        }
+    }
+
+    #[test]
     fn providers_module_loads_without_credentials() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("lua")).unwrap();
@@ -2132,7 +2236,7 @@ mod tests {
         assert_eq!(config.providers.len(), 9);
         assert_eq!(config.providers["chatgpt"].protocol, "chatgpt-responses");
         assert!(matches!(&config.providers["chatgpt"].auth,
-            ProviderAuth::OAuth { oauth } if oauth == "openai-chatgpt"));
+            ProviderAuth::OAuth { oauth, .. } if oauth == "openai-chatgpt"));
         assert!(config.default_profile.is_none());
     }
 

@@ -8,7 +8,7 @@ use rness_engine::session::projection::{ModelContext, ModelTurn};
 use rness_engine::turn::provider::{Provider, StepOutcome, StepRequest};
 use rness_protocol::events::{ChunkDelta, ContentPart};
 use rness_providers::anthropic::AnthropicProvider;
-use rness_providers::auth::openai::{CodexCredentialSource, STORE_KEY};
+use rness_providers::auth::openai::STORE_KEY;
 use rness_providers::auth::{CredentialStore, Tokens};
 use rness_providers::openai::OpenAiProvider;
 use rness_providers::responses::ResponsesProvider;
@@ -199,7 +199,7 @@ fn provider(
             tokens.extra.insert("accountId".into(), json!("acct"));
             store.save_tokens(STORE_KEY, &tokens).unwrap();
             Arc::new(
-                ResponsesProvider::new(CodexCredentialSource::new(store), "m")
+                ResponsesProvider::chatgpt(store, "m")
                     .with_base_url(base)
                     .with_stream_idle_timeout(idle),
             )

@@ -17,8 +17,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::AuthError;
-use crate::auth::{CredentialStore, Tokens};
+use super::flow::{
+    poll_device, refuse_manual, LoginEvent, LoginFlow, LoginIo, LoginOptions, Poll, Prompt,
+};
+use super::{AuthError, Tokens};
 
 /// OpenCode's GitHub OAuth app (the client GitHub approved for Copilot).
 pub const CLIENT_ID: &str = "Ov23li8tweQw6odWQebz";
@@ -32,21 +34,10 @@ pub const DEFAULT_API_BASE: &str = "https://api.githubcopilot.com";
 /// Extra wait on top of the server-requested polling interval, so clock
 /// skew never earns a `slow_down`.
 const POLL_SAFETY_MARGIN: Duration = Duration::from_secs(3);
-/// Fallback when the device response carries no `expires_in`.
-const DEFAULT_DEVICE_TTL_SECS: u64 = 900;
 
 /// Stored-token metadata keys (camelCase like the rest of the file).
 const ENTERPRISE_URL: &str = "enterpriseUrl";
 const API_ENDPOINT: &str = "apiEndpoint";
-
-/// Receives the verification URL and the code to enter there.
-pub type OnDeviceCode = Box<dyn Fn(&str, &str) + Send + Sync>;
-
-/// Where the device flow reports progress (the CLI prints these).
-pub struct DevicePrompt {
-    /// Called once with the verification URL and the code to enter there.
-    pub on_code: OnDeviceCode,
-}
 
 #[derive(Debug, Deserialize)]
 struct DeviceCode {
@@ -235,7 +226,7 @@ impl DeviceFlowClient {
     }
 
     /// Run the device flow to completion and return the tokens to store.
-    pub async fn login(&self, prompt: &DevicePrompt) -> Result<Tokens, AuthError> {
+    pub async fn login(&self, io: &dyn LoginIo) -> Result<Tokens, AuthError> {
         let device: DeviceCode = serde_json::from_value(
             self.post_json(
                 &format!("{}/login/device/code", self.web_base),
@@ -244,22 +235,12 @@ impl DeviceFlowClient {
             .await?,
         )
         .map_err(|e| AuthError::OAuth(format!("bad device code response: {e}")))?;
-        (prompt.on_code)(&device.verification_uri, &device.user_code);
+        io.notify(LoginEvent::DeviceCode {
+            url: &device.verification_uri,
+            code: &device.user_code,
+        });
 
-        let ttl = if device.expires_in > 0 {
-            device.expires_in
-        } else {
-            DEFAULT_DEVICE_TTL_SECS
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(ttl);
-        let mut wait = Duration::from_secs(device.interval.max(1));
-        let access = loop {
-            tokio::time::sleep(wait + self.margin).await;
-            if tokio::time::Instant::now() >= deadline {
-                return Err(AuthError::OAuth(
-                    "device code expired before it was approved; run the login again".into(),
-                ));
-            }
+        let access = poll_device(device.interval, device.expires_in, self.margin, || async {
             let poll: TokenPoll = serde_json::from_value(
                 self.post_json(
                     &format!("{}/login/oauth/access_token", self.web_base),
@@ -273,25 +254,19 @@ impl DeviceFlowClient {
             )
             .map_err(|e| AuthError::OAuth(format!("bad token response: {e}")))?;
             if let Some(token) = poll.access_token.filter(|t| !t.is_empty()) {
-                break token;
+                return Ok(Poll::Ready(token));
             }
             match poll.error.as_deref() {
-                Some("authorization_pending") => {}
-                Some("slow_down") => {
-                    wait = match poll.interval {
-                        Some(seconds) if seconds > 0 => Duration::from_secs(seconds),
-                        _ => wait + Duration::from_secs(5),
-                    };
-                }
-                other => {
-                    let detail = poll.error_description.unwrap_or_default();
-                    return Err(AuthError::OAuth(format!(
-                        "device authorization failed: {} {detail}",
-                        other.unwrap_or("no token")
-                    )));
-                }
+                Some("authorization_pending") => Ok(Poll::Pending),
+                Some("slow_down") => Ok(Poll::SlowDown(poll.interval)),
+                other => Err(AuthError::OAuth(format!(
+                    "device authorization failed: {} {}",
+                    other.unwrap_or("no token"),
+                    poll.error_description.unwrap_or_default()
+                ))),
             }
-        };
+        })
+        .await?;
 
         let user = self.copilot_user(&access).await;
         if let Some(denied) = user.as_ref().and_then(entitlement_error) {
@@ -328,29 +303,65 @@ impl DeviceFlowClient {
     }
 }
 
-/// Log in on github.com (or `enterprise`) and persist under `credential_key`.
-pub async fn login_as(
-    store: &CredentialStore,
-    prompt: &DevicePrompt,
-    credential_key: &str,
-    enterprise: Option<&str>,
-) -> Result<Tokens, AuthError> {
-    let client = match enterprise {
-        Some(domain) => DeviceFlowClient::enterprise(domain)?,
-        None => DeviceFlowClient::default(),
-    };
-    login_with(&client, store, prompt, credential_key).await
+/// The GitHub Copilot sign-in.
+#[derive(Default)]
+pub struct CopilotFlow {
+    base_url: Option<String>,
 }
 
-pub async fn login_with(
-    client: &DeviceFlowClient,
-    store: &CredentialStore,
-    prompt: &DevicePrompt,
-    credential_key: &str,
-) -> Result<Tokens, AuthError> {
-    let tokens = client.login(prompt).await?;
-    store.save_tokens(credential_key, &tokens)?;
-    Ok(tokens)
+impl CopilotFlow {
+    /// Use a mock GitHub (tests).
+    pub fn with_base_url(base: &str) -> Self {
+        Self {
+            base_url: Some(base.into()),
+        }
+    }
+}
+
+const PUBLIC_GITHUB: &str = "github.com";
+
+#[async_trait::async_trait]
+impl LoginFlow for CopilotFlow {
+    fn id(&self) -> &str {
+        STORE_KEY
+    }
+    fn aliases(&self) -> &[&str] {
+        &["copilot"]
+    }
+    fn label(&self) -> &str {
+        "GitHub Copilot"
+    }
+    fn check(&self, options: &LoginOptions) -> Result<(), AuthError> {
+        refuse_manual(options)
+    }
+    async fn login(&self, io: &dyn LoginIo, options: &LoginOptions) -> Result<Tokens, AuthError> {
+        let domain = match &options.enterprise {
+            Some(domain) => domain.clone(),
+            None => io
+                .prompt(Prompt {
+                    message: "Where is your GitHub account? For GitHub Enterprise, type its \
+                              domain (company.ghe.com)",
+                    choices: &[PUBLIC_GITHUB],
+                    error: None,
+                })
+                .await?
+                .ok_or_else(|| AuthError::OAuth("sign-in cancelled".into()))?,
+        };
+        let client = match (domain.trim(), &self.base_url) {
+            (_, Some(base)) => DeviceFlowClient::with_base_url(base),
+            ("" | PUBLIC_GITHUB, None) => DeviceFlowClient::default(),
+            (domain, None) => DeviceFlowClient::enterprise(domain)?,
+        };
+        client.login(io).await
+    }
+    /// The GitHub token does not expire and has no refresh token.
+    async fn refresh(&self, _: &Tokens) -> Result<Tokens, AuthError> {
+        Err(AuthError::NoCredentials)
+    }
+    fn describe(&self, tokens: &Tokens) -> Option<String> {
+        (!tokens.subscription_type.is_empty())
+            .then(|| format!("Copilot {}", tokens.subscription_type))
+    }
 }
 
 #[cfg(test)]

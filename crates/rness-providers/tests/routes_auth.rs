@@ -65,7 +65,8 @@ async fn body_inactivity_timeout_is_explicit_and_retryable() {
                     },
                 )
                 .unwrap();
-            routes::build_with_oauth(&route, "test", store, "qa".into()).unwrap()
+            routes::build_with_oauth(&route, "test", store, "qa".into(), &Default::default())
+                .unwrap()
         } else {
             routes::build_with_api_key(&route, "test", "fake".into()).unwrap()
         };
@@ -229,8 +230,14 @@ async fn oauth_uses_named_tokens_not_stored_api_keys() {
             cache_ttl: routes::CacheTtl::Auto,
             request_compression: Default::default(),
         };
-        let provider =
-            routes::build_with_oauth(&route, "test", store, "custom-login".into()).unwrap();
+        let provider = routes::build_with_oauth(
+            &route,
+            "test",
+            store,
+            "custom-login".into(),
+            &Default::default(),
+        )
+        .unwrap();
         send(provider.as_ref()).await;
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests[0].headers["x-tenant"], "tenant-secret");

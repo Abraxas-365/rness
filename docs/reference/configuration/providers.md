@@ -19,7 +19,7 @@ rness.providers.register("router", {
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | Name argument | string | Yes | Nonempty connection name; cannot contain `/` |
-| `protocol` | string | Yes | `openai-chat`, `anthropic`, `chatgpt-responses`, or `github-copilot` |
+| `protocol` | string | Yes | `openai-chat`, `openai-responses`, `anthropic`, `chatgpt-responses`, or `github-copilot` |
 | `base_url` | string | Yes | HTTP(S) endpoint base appropriate to the adapter |
 | `auth` | boolean or table | Yes | Explicit authentication strategy below |
 | `headers` | table of string names to string values | No | Additional provider request headers; defaults to `{}` |
@@ -66,8 +66,11 @@ Choose one strategy:
 | `auth = { env = "VARIABLE" }` | Read exactly that nonempty environment variable as an API key |
 | `auth = { credential = "entry" }` | Read the API key from exactly that credential-store entry |
 | `auth = { oauth = "entry" }` | Use stored OAuth tokens and the adapter's refresh behavior |
+| `auth = { oauth = { … } }` | Declare an OAuth sign-in and use its tokens; see [below](#declaring-an-oauth-sign-in) |
 
-Explicit environment and stored-key strategies do not silently fall back to each other. `auth = true` is invalid. OAuth is supported by the Anthropic, ChatGPT Responses and GitHub Copilot adapters, not the generic OpenAI chat adapter. ChatGPT Responses and GitHub Copilot require OAuth rather than an API key.
+Explicit environment and stored-key strategies do not silently fall back to each other. `auth = true` is invalid. The Anthropic, ChatGPT Responses and GitHub Copilot adapters use their own built-in sign-in; `openai-chat` and `openai-responses` use a declared one. ChatGPT Responses and GitHub Copilot require OAuth rather than an API key.
+
+An OpenAI API key and a ChatGPT sign-in are different credentials. A key (`OPENAI_API_KEY`, or `rness auth set-key --provider openai`) goes with `protocol = "openai-chat"` or `"openai-responses"` at `https://api.openai.com/v1`. The ChatGPT subscription (`rness auth login --provider openai-chatgpt`) goes with `protocol = "chatgpt-responses"`. For `auth login`, `chatgpt` and `openai` are accepted as other names for `openai-chatgpt`; `auth logout --provider openai` removes only the stored API key entry.
 
 Example stored-key management:
 
@@ -82,7 +85,51 @@ With no key positional argument, `set-key` reads standard input. Avoid placing k
 
 `rness auth status --json` prints the same status as one JSON object, for scripts: `credentials` (each stored or declared credential: `name`, `api_key` stored, `oauth` null or `{expired, refreshable, subscription}`), `env` (providers declared with `auth = { env = … }`: `provider`, `env`, `set`) and `file`. It never prints a key or token.
 
-Custom OAuth store references select an entry; they do not define an arbitrary OAuth issuer or login implementation.
+A string in `oauth` selects a store entry; it does not define an issuer. To sign in to another service, declare it.
+
+### Signing in from a session
+
+With the default flavor's `login` plugin, `/login` lists the sign-ins, `/login <name> [account]` runs one and `/logout <name> [account]` forgets its tokens. An API key stored under the same name is kept; `rness auth logout` removes the whole entry, key included. Addresses and codes appear as notices, and questions (such as the GitHub Enterprise domain) in the question overlay, which needs the `questions` plugin. The next request uses the new tokens; no restart is needed. `rness.login_ui = { open_browser = false }` only shows the address. API keys are not entered here because the overlay does not hide what you type: use `rness auth set-key`.
+
+Plugins can use `rness.auth.flows()`, `rness.auth.login(id, { session = …, account = … })` (inside a command) and `rness.auth.logout(id, { account = … })`. Tokens are never passed to Lua.
+
+### Declaring an OAuth sign-in
+
+A service with standard OAuth for public clients, whose API is OpenAI-compatible, needs only configuration:
+
+```lua
+rness.providers.register("acme", {
+  protocol = "openai-chat", -- or "openai-responses"
+  base_url = "https://api.acme.example/v1",
+  auth = { oauth = {
+    label = "Acme Code",
+    flow = "device",
+    client_id = "YOUR_CLIENT_ID",
+    scope = "chat offline_access",
+    device_url = "https://auth.acme.example/oauth/device/code",
+    token_url = "https://auth.acme.example/oauth/token",
+  } },
+})
+```
+
+After a restart, sign in with `rness auth login --provider acme` or `/login acme`.
+
+| Field | Meaning |
+| --- | --- |
+| `flow` | `device` (RFC 8628: enter a code in any browser) or `pkce` (browser redirect to this machine) |
+| `client_id` | The public client ID the service gave you. Check the service's terms before using another application's |
+| `token_url` | Token endpoint, for sign-in and refresh |
+| `device_url` | `device` only, required: device authorization endpoint |
+| `authorize_url` | `pkce` only, required: authorization endpoint |
+| `authorize_params` | `pkce` only: extra query parameters, as a table of strings |
+| `redirect_uri` | `pkce` only: the registered loopback redirect. Defaults to `http://127.0.0.1/callback`; without a port, a free one is used |
+| `scope` | Space-separated scopes |
+| `label` | Service name shown to you; defaults to `id` |
+| `id` | Sign-in name and credential-store entry; defaults to the provider name. Providers that repeat the same declaration with the same `id` share one sign-in |
+
+Endpoints and `base_url` must use HTTPS (HTTP is accepted on this machine only). Requests carry the access token as a bearer token. Tokens are refreshed within five minutes of expiry, and once when a request is answered with 401. Unknown fields fail startup, and an `id` cannot be the name of a built-in sign-in.
+
+Client secrets, exchanging the token for an API key, and services with their own API format are not covered: they need a `LoginFlow` or an adapter in `rness-providers`.
 
 ## GitHub Copilot
 

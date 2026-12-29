@@ -46,6 +46,9 @@ pub struct OpenAiProvider {
     /// Authentication supplied by a composite transport (GitHub Copilot)
     /// instead of `api_key`.
     signer: Option<crate::RequestSigner>,
+    /// The tokens of a declared sign-in, instead of `api_key`: refreshed
+    /// near expiry and once after a 401.
+    oauth: Option<crate::auth::OAuthSource>,
     /// Replay `reasoning_opaque` / `reasoning_text` on assistant messages
     /// (GitHub Copilot: Claude and Gemini need their opaque reasoning back
     /// for multi-turn tool use). Off for generic OpenAI-compatible servers,
@@ -65,8 +68,16 @@ impl OpenAiProvider {
             model: model.into(),
             extra_body: json!({}),
             signer: None,
+            oauth: None,
             replay_reasoning_opaque: false,
         }
+    }
+
+    /// Authenticate with the access token of a declared sign-in.
+    pub fn with_oauth(source: crate::auth::OAuthSource, model: impl Into<String>) -> Self {
+        let mut provider = Self::new(String::new(), model).without_auth();
+        provider.oauth = Some(source);
+        provider
     }
 
     /// `POST {base_url}/chat/completions` authenticated by `signer`, with
@@ -694,6 +705,18 @@ impl Provider for OpenAiProvider {
 
     async fn step(&self, request: StepRequest<'_>, cancel: &CancellationToken) -> StepOutcome {
         let started = Instant::now();
+        let auth_failed = |source: &crate::auth::OAuthSource, e| StepOutcome::Failed {
+            error: crate::auth_error(source, e),
+            partial: vec![],
+        };
+        let mut tokens = None;
+        if let Some(source) = &self.oauth {
+            match source.resolve().await {
+                Ok(t) => tokens = Some(t),
+                Err(e) => return auth_failed(source, e),
+            }
+        }
+        let mut refreshed = false;
         let mut rejected = Vec::new();
         let response = loop {
             let mut used = Vec::new();
@@ -726,6 +749,9 @@ impl Provider for OpenAiProvider {
             if let Some(key) = &self.api_key {
                 http_request = http_request.bearer_auth(key);
             }
+            if let Some(tokens) = &tokens {
+                http_request = http_request.bearer_auth(&tokens.access_token);
+            }
             if let Some(signer) = &self.signer {
                 http_request = signer(http_request, &body);
             }
@@ -747,6 +773,18 @@ impl Provider for OpenAiProvider {
             };
 
             let status = response.status();
+            if let (Some(source), reqwest::StatusCode::UNAUTHORIZED, false) =
+                (&self.oauth, status, refreshed)
+            {
+                refreshed = true;
+                match source.handle_unauthorized().await {
+                    Ok(t) => {
+                        tokens = Some(t);
+                        continue;
+                    }
+                    Err(e) => return auth_failed(source, e),
+                }
+            }
             if !status.is_success() {
                 let retry_after = crate::sse::retry_after(response.headers());
                 let retryable = status.as_u16() == 429 || status.is_server_error();

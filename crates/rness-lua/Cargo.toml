@@ -13,6 +13,7 @@ rness-kernel.workspace = true
 rness-protocol.workspace = true
 rness-engine.workspace = true
 rness-mcp.workspace = true
+rness-providers.workspace = true
 open.workspace = true
 mlua.workspace = true
 regex.workspace = true

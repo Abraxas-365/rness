@@ -16,6 +16,7 @@ mod control_journal;
 mod control_socket;
 #[cfg(all(feature = "experimental-control", windows))]
 mod control_windows;
+mod login;
 
 use std::sync::Arc;
 
@@ -29,7 +30,8 @@ use rness_protocol::api::{ClientRequest, History};
 use rness_protocol::events::{
     CallConfig, ContentPart, ModelSelection, Reasoning, SessionId, UserIntent,
 };
-use rness_providers::auth::{login_as, CredentialStore, LoginPrompt, OAuthConfig};
+use rness_providers::auth::flow::{sign_in, LoginFlows, LoginOptions};
+use rness_providers::auth::CredentialStore;
 use rness_providers::routes;
 
 #[derive(Parser)]
@@ -399,10 +401,11 @@ fn run_plugin(action: PluginAction) -> anyhow::Result<()> {
 
 #[derive(clap::Subcommand)]
 enum AuthAction {
-    /// Log in via browser OAuth (Claude Pro/Max, ChatGPT Plus/Pro) or the
-    /// GitHub device flow (GitHub Copilot).
+    /// Sign in with OAuth: Claude Pro/Max, ChatGPT Plus/Pro, GitHub Copilot,
+    /// or a sign-in declared in init.lua.
     Login {
-        /// Which provider: anthropic, openai-chatgpt or github-copilot.
+        /// Which sign-in: anthropic, openai-chatgpt, github-copilot, or the
+        /// id of a declared one.
         #[arg(long, default_value = "anthropic")]
         provider: String,
         /// Named account (e.g. "work"). Default account when omitted.
@@ -577,13 +580,8 @@ async fn run() -> anyhow::Result<u8> {
     let mut auth_oauth = std::collections::HashMap::<String, String>::new();
     let mut auth_store = std::collections::HashMap::<String, String>::new();
     for (name, declaration) in &startup.providers {
-        let kind = match declaration.protocol.as_str() {
-            "openai-chat" => routes::Kind::OpenAiCompatible,
-            "anthropic" => routes::Kind::Anthropic,
-            "chatgpt-responses" => routes::Kind::ChatGptResponses,
-            "github-copilot" => routes::Kind::GitHubCopilot,
-            _ => anyhow::bail!("provider {name}: unknown protocol"),
-        };
+        let kind = routes::Kind::parse(&declaration.protocol)
+            .with_context(|| format!("provider {name}: unknown protocol"))?;
         let oauth_only = matches!(
             kind,
             routes::Kind::ChatGptResponses | routes::Kind::GitHubCopilot
@@ -594,9 +592,7 @@ async fn run() -> anyhow::Result<u8> {
             {
                 None
             }
-            rness_lua::api::config::ProviderAuth::OAuth { oauth }
-                if !oauth.is_empty() && !matches!(kind, routes::Kind::OpenAiCompatible) =>
-            {
+            rness_lua::api::config::ProviderAuth::OAuth { oauth, .. } if !oauth.is_empty() => {
                 auth_oauth.insert(name.clone(), oauth.clone());
                 None
             }
@@ -618,20 +614,22 @@ async fn run() -> anyhow::Result<u8> {
             ),
             _ => anyhow::bail!("provider {name}: invalid credential declaration"),
         };
-        route_table.insert(
-            name.clone(),
-            routes::Route {
-                kind,
-                base_url: Some(declaration.base_url.clone()),
-                credential,
-                stream_idle_timeout: Some(std::time::Duration::from_secs(300)),
-                prompt_caching: matches!(kind, routes::Kind::Anthropic),
-                cache_ttl: routes::CacheTtl::Auto,
-                request_compression: routes::RequestCompression::Auto,
-                headers: rness_providers::headers::ProviderHeaders::new(&declaration.headers)
-                    .map_err(|e| anyhow::anyhow!("provider {name}: {e}"))?,
-            },
-        );
+        let route = routes::Route {
+            kind,
+            base_url: Some(declaration.base_url.clone()),
+            credential,
+            stream_idle_timeout: Some(std::time::Duration::from_secs(300)),
+            prompt_caching: matches!(kind, routes::Kind::Anthropic),
+            cache_ttl: routes::CacheTtl::Auto,
+            request_compression: routes::RequestCompression::Auto,
+            headers: rness_providers::headers::ProviderHeaders::new(&declaration.headers)
+                .map_err(|e| anyhow::anyhow!("provider {name}: {e}"))?,
+        };
+        if let Some(oauth) = auth_oauth.get(name) {
+            routes::oauth_flow(&route, &startup.login_flows, oauth)
+                .map_err(|e| anyhow::anyhow!("provider {name}: {e}"))?;
+        }
+        route_table.insert(name.clone(), route);
     }
     for spec in &cli.route {
         let (name, route) = routes::parse_route_spec(spec).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -853,6 +851,7 @@ async fn run() -> anyhow::Result<u8> {
     let credential_store = CredentialStore::new(CredentialStore::default_path());
     let resolver_routes = route_table.clone();
     let resolver_store = credential_store.clone();
+    let resolver_flows = startup.login_flows.clone();
     let image_policy = startup.images.clone();
     let image_root = CredentialStore::default_path()
         .parent()
@@ -887,6 +886,7 @@ async fn run() -> anyhow::Result<u8> {
                         &selection.model,
                         resolver_store.clone(),
                         effective,
+                        &resolver_flows,
                     );
                 }
                 if let Some(credential) = auth_store.get(&selection.route) {
@@ -3912,6 +3912,14 @@ fn first_available_credential(store: &CredentialStore, base_provider: &str) -> O
     None
 }
 
+/// The declarations of `~/.rness/init.lua`, without starting plugins.
+fn startup_config() -> anyhow::Result<rness_lua::api::config::StartupConfig> {
+    let init = dirs::home_dir()
+        .context("no home directory")?
+        .join(".rness/init.lua");
+    rness_lua::api::config::load(&init).map_err(|e| anyhow::anyhow!("startup configuration: {e}"))
+}
+
 async fn run_auth(action: AuthAction) -> anyhow::Result<()> {
     let store = CredentialStore::new(CredentialStore::default_path());
     match action {
@@ -3921,113 +3929,33 @@ async fn run_auth(action: AuthAction) -> anyhow::Result<()> {
             enterprise,
             manual,
         } => {
-            if enterprise.is_some() && !matches!(provider.as_str(), "github-copilot" | "copilot") {
-                bail!("--enterprise applies only to --provider github-copilot");
-            }
-            if manual && provider != "anthropic" {
-                bail!("--manual applies only to --provider anthropic");
-            }
-            let cred_key = CredentialStore::credential_key(&provider, account.as_deref());
-            let label = if let Some(ref a) = account {
-                format!("{provider} (account: {a})")
-            } else {
-                provider.clone()
+            let flow = match LoginFlows::default().get(&provider) {
+                Some(flow) => flow,
+                // Only a declared sign-in needs init.lua: the built-in ones
+                // work while it is broken.
+                None => {
+                    let flows = startup_config()
+                        .with_context(|| format!("'{provider}' is not a built-in sign-in"))?
+                        .login_flows;
+                    flows.get(&provider).with_context(|| {
+                        format!("no OAuth login for '{provider}' ({})", flows.names())
+                    })?
+                }
             };
-            let prompt = LoginPrompt {
-                on_url: Box::new(|url| {
-                    println!("If the browser didn't open, visit:\n\n  {url}\n");
-                    println!("Waiting for authentication…");
-                }),
+            match &account {
+                Some(account) => println!("Signing in to {} (account: {account})…", flow.label()),
+                None => println!("Signing in to {}…", flow.label()),
+            }
+            let options = LoginOptions {
+                // Without the flag it is github.com; nothing is asked here.
+                enterprise: Some(enterprise.unwrap_or_default()),
+                manual,
             };
-            match provider.as_str() {
-                "anthropic" if manual => {
-                    use std::io::{IsTerminal as _, Write as _};
-                    // A person at a terminal gets another try; a relay
-                    // (stdin not a terminal) a failure naming why.
-                    let retry = std::io::stdin().is_terminal();
-                    let prompt = rness_providers::auth::ManualLoginPrompt {
-                        on_url: Box::new(|url| {
-                            println!("Open this address in any browser and sign in with your Claude account:\n\n  {url}\n");
-                            print!("Paste the code the page shows here > ");
-                            let _ = std::io::stdout().flush();
-                        }),
-                        on_invalid: Box::new(move |why| {
-                            if retry {
-                                print!("{why}\nPaste the code the page shows here > ");
-                                let _ = std::io::stdout().flush();
-                            }
-                            retry
-                        }),
-                    };
-                    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-                    let tokens = rness_providers::auth::login_manual_as(
-                        OAuthConfig::default(),
-                        &store,
-                        &prompt,
-                        stdin,
-                        &cred_key,
-                    )
-                    .await?;
-                    print!("\nLogin successful");
-                    if !tokens.subscription_type.is_empty() {
-                        print!(" ({} subscription)", tokens.subscription_type);
-                    }
-                    println!("!");
-                }
-                "anthropic" => {
-                    println!("Opening browser to log in with your Claude account ({label})…");
-                    let tokens =
-                        login_as(OAuthConfig::default(), &store, &prompt, &cred_key).await?;
-                    print!("Login successful");
-                    if !tokens.subscription_type.is_empty() {
-                        print!(" ({} subscription)", tokens.subscription_type);
-                    }
-                    println!("!");
-                }
-                "openai-chatgpt" | "openai" | "chatgpt" => {
-                    println!("Opening browser to sign in with ChatGPT ({label})…");
-                    let tokens =
-                        rness_providers::auth::openai::login_as(&store, &prompt, &cred_key).await?;
-                    print!("Login successful");
-                    if let Some(email) = tokens.extra.get("email").and_then(|v| v.as_str()) {
-                        print!(" ({email})");
-                    }
-                    println!("!");
-                }
-                "github-copilot" | "copilot" => {
-                    let cred_key = CredentialStore::credential_key(
-                        rness_providers::auth::github_copilot::STORE_KEY,
-                        account.as_deref(),
-                    );
-                    match &enterprise {
-                        Some(domain) => {
-                            println!("Logging in to GitHub Copilot on {domain} ({label})…")
-                        }
-                        None => println!("Logging in to GitHub Copilot ({label})…"),
-                    }
-                    let device = rness_providers::auth::github_copilot::DevicePrompt {
-                        on_code: Box::new(|url, code| {
-                            println!("\nOpen {url} and enter the code:\n\n  {code}\n");
-                            println!("Waiting for authorization…");
-                            let _ = open::that(url);
-                        }),
-                    };
-                    let tokens = rness_providers::auth::github_copilot::login_as(
-                        &store,
-                        &device,
-                        &cred_key,
-                        enterprise.as_deref(),
-                    )
-                    .await?;
-                    print!("Login successful");
-                    if !tokens.subscription_type.is_empty() {
-                        print!(" (Copilot {})", tokens.subscription_type);
-                    }
-                    println!("!");
-                }
-                other => bail!(
-                    "no OAuth login for '{other}' (anthropic, openai-chatgpt or github-copilot)"
-                ),
+            let io = login::TerminalIo::default();
+            let tokens = sign_in(flow.as_ref(), &io, &options, &store, account.as_deref()).await?;
+            match flow.describe(&tokens) {
+                Some(who) => println!("\nLogin successful ({who})!"),
+                None => println!("\nLogin successful!"),
             }
         }
         AuthAction::SetKey {
@@ -4058,12 +3986,7 @@ async fn run_auth(action: AuthAction) -> anyhow::Result<()> {
             println!("{label} API key saved to {}", store.path().display());
         }
         AuthAction::Status { json } => {
-            let config = rness_lua::api::config::load(
-                &dirs::home_dir()
-                    .context("no home directory")?
-                    .join(".rness/init.lua"),
-            )
-            .map_err(|e| anyhow::anyhow!("startup configuration: {e}"))?;
+            let config = startup_config()?;
             let mut names = store.list()?;
             // Providers whose key comes from an environment variable.
             let mut envs = Vec::new();
@@ -4078,7 +4001,7 @@ async fn run_auth(action: AuthAction) -> anyhow::Result<()> {
                             }
                         }
                     }
-                    rness_lua::api::config::ProviderAuth::OAuth { oauth } => {
+                    rness_lua::api::config::ProviderAuth::OAuth { oauth, .. } => {
                         names.push(oauth.clone());
                         for acct in store.accounts(oauth)? {
                             if let Some(a) = acct {
@@ -4176,14 +4099,20 @@ async fn run_auth(action: AuthAction) -> anyhow::Result<()> {
             println!("\nfile: {}", store.path().display());
         }
         AuthAction::Logout { provider, account } => {
-            let cred_key = CredentialStore::credential_key(&provider, account.as_deref());
-            let label = if let Some(ref a) = account {
-                format!("{provider} (account: {a})")
-            } else {
-                provider.clone()
-            };
-            store.delete(&cred_key)?;
-            println!("{label} credentials removed.");
+            let stored = store.list()?;
+            let mut removed = false;
+            for entry in LoginFlows::default().logout_entries(&provider) {
+                let key = CredentialStore::credential_key(&entry, account.as_deref());
+                if stored.contains(&key) {
+                    store.delete(&key)?;
+                    println!("{key} credentials removed.");
+                    removed = true;
+                }
+            }
+            if !removed {
+                let key = CredentialStore::credential_key(&provider, account.as_deref());
+                println!("No stored credentials for {key}.");
+            }
         }
     }
     Ok(())

@@ -5,8 +5,9 @@
 use rness_engine::session::projection::{ModelContext, ModelTurn};
 use rness_engine::turn::provider::{Provider, StepOutcome, StepRequest};
 use rness_protocol::events::*;
-use rness_providers::auth::github_copilot::{self, DeviceFlowClient, DevicePrompt, STORE_KEY};
-use rness_providers::auth::{CredentialStore, Tokens};
+use rness_providers::auth::flow::{sign_in, LoginEvent, LoginFlows, LoginIo, LoginOptions, Prompt};
+use rness_providers::auth::github_copilot::{self, CopilotFlow, STORE_KEY};
+use rness_providers::auth::{AuthError, CredentialStore, Tokens};
 use rness_providers::routes::{self, Kind, Route};
 use serde_json::json;
 use tempfile::TempDir;
@@ -26,6 +27,27 @@ fn chat_sse(chunks: &[serde_json::Value]) -> ResponseTemplate {
     let mut body: String = chunks.iter().map(|d| format!("data: {d}\n\n")).collect();
     body.push_str("data: [DONE]\n\n");
     ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+}
+
+/// Records the device code; answers the account question with github.com.
+#[derive(Default)]
+struct Person {
+    shown: std::sync::Mutex<Option<(String, String)>>,
+    asked: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl LoginIo for Person {
+    fn notify(&self, event: LoginEvent<'_>) {
+        if let LoginEvent::DeviceCode { url, code } = event {
+            *self.shown.lock().unwrap() = Some((url.into(), code.into()));
+        }
+    }
+    async fn prompt(&self, prompt: Prompt<'_>) -> Result<Option<String>, AuthError> {
+        let choices = prompt.choices.iter().map(|c| c.to_string()).collect();
+        self.asked.lock().unwrap().push(choices);
+        Ok(Some("github.com".into()))
+    }
 }
 
 fn store_with_token(dir: &TempDir) -> CredentialStore {
@@ -135,27 +157,18 @@ async fn device_flow_stores_token_endpoint_and_plan() {
         .mount(&server)
         .await;
 
-    let shown = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let seen = shown.clone();
-    let prompt = DevicePrompt {
-        on_code: Box::new(move |url, code| {
-            *seen.lock().unwrap() = Some((url.to_string(), code.to_string()));
-        }),
-    };
+    let person = Person::default();
     let dir = TempDir::new().unwrap();
     let store = CredentialStore::new(dir.path().join("credentials.json"));
-    let tokens = github_copilot::login_with(
-        &DeviceFlowClient::with_base_url(&server.uri()),
-        &store,
-        &prompt,
-        STORE_KEY,
-    )
-    .await
-    .unwrap();
+    let flow = CopilotFlow::with_base_url(&server.uri());
+    let tokens = sign_in(&flow, &person, &LoginOptions::default(), &store, None)
+        .await
+        .unwrap();
     assert_eq!(
-        shown.lock().unwrap().clone().unwrap(),
+        person.shown.lock().unwrap().clone().unwrap(),
         ("https://github.com/login/device".into(), "ABCD-1234".into())
     );
+    assert_eq!(*person.asked.lock().unwrap(), [["github.com"]]);
     assert_eq!(tokens.subscription_type, "business");
     let saved = store.tokens(STORE_KEY).unwrap().unwrap();
     assert_eq!(saved.access_token, "gho_new");
@@ -187,17 +200,16 @@ async fn device_flow_refuses_accounts_without_copilot() {
         .await;
     let dir = TempDir::new().unwrap();
     let store = CredentialStore::new(dir.path().join("credentials.json"));
-    let prompt = DevicePrompt {
-        on_code: Box::new(|_, _| {}),
+    let options = LoginOptions {
+        enterprise: Some(String::new()),
+        ..Default::default()
     };
-    let error = github_copilot::login_with(
-        &DeviceFlowClient::with_base_url(&server.uri()),
-        &store,
-        &prompt,
-        STORE_KEY,
-    )
-    .await
-    .unwrap_err();
+    let person = Person::default();
+    let flow = CopilotFlow::with_base_url(&server.uri());
+    let error = sign_in(&flow, &person, &options, &store, None)
+        .await
+        .unwrap_err();
+    assert!(person.asked.lock().unwrap().is_empty(), "already answered");
     assert!(error.to_string().contains("seat"), "{error}");
     assert!(store.tokens(STORE_KEY).unwrap().is_none());
 }
@@ -251,6 +263,7 @@ async fn claude_models_use_messages_with_copilot_headers() {
         "claude-sonnet-4.5",
         store_with_token(&dir),
         STORE_KEY.into(),
+        &LoginFlows::default(),
     )
     .unwrap();
     let context = ModelContext {
@@ -317,6 +330,7 @@ async fn gpt5_models_use_stateless_responses_and_tool_loops_are_agent() {
         "gpt-5.2",
         store_with_token(&dir),
         STORE_KEY.into(),
+        &LoginFlows::default(),
     )
     .unwrap();
     let context = ModelContext {
@@ -402,6 +416,7 @@ async fn chat_models_replay_reasoning_opaque() {
         "gemini-2.5-pro",
         store_with_token(&dir),
         STORE_KEY.into(),
+        &LoginFlows::default(),
     )
     .unwrap();
     let mut context = ModelContext {
@@ -439,6 +454,7 @@ async fn disabled_models_fail_with_the_reason() {
         "claude-opus-4.5",
         store_with_token(&dir),
         STORE_KEY.into(),
+        &LoginFlows::default(),
     )
     .unwrap();
     let context = ModelContext {
@@ -488,6 +504,7 @@ async fn rejected_token_points_to_login_and_relogin_is_picked_up() {
         "gpt-4.1",
         store.clone(),
         STORE_KEY.into(),
+        &LoginFlows::default(),
     )
     .unwrap();
     let context = ModelContext {
@@ -528,6 +545,7 @@ async fn missing_login_points_to_the_login_command() {
         "gpt-4.1",
         store,
         STORE_KEY.into(),
+        &LoginFlows::default(),
     )
     .unwrap();
     let context = ModelContext {

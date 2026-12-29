@@ -124,7 +124,7 @@ rness auth login --provider openai-chatgpt
 rness -m chatgpt/gpt-6-astra --reasoning high
 ```
 
-The login provider is `openai-chatgpt`; the configured connection name used by `--model` is `chatgpt`.
+The login provider is `openai-chatgpt`; the configured connection name used by `--model` is `chatgpt`. Inside a session, `/login` does the same for every provider that signs in with OAuth.
 
 #### GitHub Copilot: device sign-in
 

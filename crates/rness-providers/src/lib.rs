@@ -93,6 +93,19 @@ pub(crate) fn oauth_http_client(total: std::time::Duration) -> reqwest::Client {
         .expect("http client")
 }
 
+/// No usable OAuth token: a failure that names the sign-in to run.
+pub(crate) fn auth_error(
+    source: &auth::OAuthSource,
+    error: auth::AuthError,
+) -> rness_engine::turn::provider::ProviderError {
+    rness_engine::turn::provider::ProviderError {
+        code: "PROVIDER",
+        retry_after: None,
+        message: source.explain(error),
+        retryable: false,
+    }
+}
+
 /// A failed `send()`: a connect timeout is a retryable `TIMEOUT` naming the
 /// host; anything else a retryable `PROVIDER` transport error.
 pub(crate) fn transport_error(e: &reqwest::Error) -> rness_engine::turn::provider::ProviderError {

@@ -1,8 +1,9 @@
-//! ChatGPT-backend Responses API adapter — uses a ChatGPT Plus/Pro
-//! subscription ("Sign in with ChatGPT") instead of an API key.
+//! Responses API adapter: the ChatGPT backend (a ChatGPT Plus/Pro
+//! subscription, "Sign in with ChatGPT") and plain `/responses` endpoints
+//! with an API key or a declared OAuth sign-in.
 //!
-//! Wire notes (matching Codex CLI's client, verified against pi and
-//! opencode):
+//! ChatGPT wire notes (matching Codex CLI's client, verified against pi
+//! and opencode):
 //! - endpoint `POST {base}/codex/responses`, SSE stream mandatory
 //! - `store: false` is required (the backend rejects stored responses)
 //! - system prompt goes in top-level `instructions`, not an input item
@@ -21,8 +22,8 @@ use rness_protocol::events::{AssistantMessage, ContentPart, Reasoning, StopReaso
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::openai::{CodexCredential, CodexCredentialSource};
-use crate::auth::AuthError;
+use crate::auth::openai::{account_id, ChatGptFlow};
+use crate::auth::{AuthError, CredentialStore, OAuthSource, Tokens};
 use crate::sse::{SsePull, SseReader};
 
 pub const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -48,34 +49,69 @@ pub struct ResponsesProvider {
 }
 
 enum ResponsesAuth {
-    /// ChatGPT subscription OAuth: refresh near expiry, refresh once on 401.
-    Codex(CodexCredentialSource),
+    /// ChatGPT subscription OAuth, with the ChatGPT backend's headers.
+    ChatGpt(OAuthSource),
+    /// The access token of a declared sign-in as a plain bearer.
+    OAuth(OAuthSource),
+    ApiKey(String),
     /// Authentication supplied by a composite transport (GitHub Copilot).
     Signed(crate::RequestSigner),
 }
 
+impl ResponsesAuth {
+    /// Tokens are refreshed near expiry, and once after a 401.
+    fn source(&self) -> Option<&OAuthSource> {
+        match self {
+            Self::ChatGpt(source) | Self::OAuth(source) => Some(source),
+            Self::ApiKey(_) | Self::Signed(_) => None,
+        }
+    }
+}
+
 impl ResponsesProvider {
-    pub fn new(source: CodexCredentialSource, model: impl Into<String>) -> Self {
+    /// The ChatGPT backend with the subscription tokens in `store`.
+    pub fn chatgpt(store: CredentialStore, model: impl Into<String>) -> Self {
+        let source = OAuthSource::new(store, std::sync::Arc::new(ChatGptFlow::default()));
+        Self::chatgpt_with(source, model)
+    }
+
+    /// The ChatGPT backend with the tokens of `source`.
+    pub fn chatgpt_with(source: OAuthSource, model: impl Into<String>) -> Self {
         Self {
-            images: None,
-            idle_timeout: crate::sse::DEFAULT_IDLE_TIMEOUT,
-            client: crate::http_client(crate::connect_timeout(crate::sse::DEFAULT_IDLE_TIMEOUT)),
-            headers: Default::default(),
-            base_url: DEFAULT_BASE_URL.to_string(),
             path: "/codex/responses",
-            auth: ResponsesAuth::Codex(source),
-            model: model.into(),
-            reasoning: true,
+            ..Self::plain(ResponsesAuth::ChatGpt(source), DEFAULT_BASE_URL, model)
         }
     }
 
-    /// A plain `POST {base_url}/responses` endpoint whose authentication
-    /// headers `signer` attaches (no ChatGPT account headers, no refresh).
+    /// `POST {base_url}/responses` with an API key.
+    pub fn with_api_key(
+        key: impl Into<String>,
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self::plain(ResponsesAuth::ApiKey(key.into()), base_url, model)
+    }
+
+    /// `POST {base_url}/responses` with the tokens of a declared sign-in.
+    pub fn with_oauth(
+        source: OAuthSource,
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self::plain(ResponsesAuth::OAuth(source), base_url, model)
+    }
+
+    /// `POST {base_url}/responses` whose authentication headers `signer`
+    /// attaches (no ChatGPT account headers, no refresh).
     pub(crate) fn signed(
         signer: crate::RequestSigner,
         base_url: impl Into<String>,
         model: impl Into<String>,
     ) -> Self {
+        Self::plain(ResponsesAuth::Signed(signer), base_url, model)
+    }
+
+    fn plain(auth: ResponsesAuth, base_url: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             images: None,
             idle_timeout: crate::sse::DEFAULT_IDLE_TIMEOUT,
@@ -83,10 +119,18 @@ impl ResponsesProvider {
             headers: Default::default(),
             base_url: base_url.into(),
             path: "/responses",
-            auth: ResponsesAuth::Signed(signer),
+            auth,
             model: model.into(),
             reasoning: true,
         }
+    }
+
+    /// Any server and any model may be behind a plain endpoint.
+    fn is_generic(&self) -> bool {
+        matches!(
+            self.auth,
+            ResponsesAuth::OAuth(_) | ResponsesAuth::ApiKey(_)
+        )
     }
 
     /// Whether to request reasoning summaries (default on).
@@ -166,7 +210,13 @@ impl ResponsesProvider {
             "stream": true,
             "parallel_tool_calls": true,
         });
-        if self.reasoning {
+        let effort_set = matches!(
+            request.context.config.reasoning,
+            Some(Reasoning::Effort { .. })
+        );
+        // Models without reasoning reject the field, so a generic endpoint
+        // gets it only when an effort was chosen.
+        if self.reasoning && (effort_set || !self.is_generic()) {
             body["include"] = json!(["reasoning.encrypted_content"]);
             body["reasoning"] = json!({ "summary": "auto" });
         }
@@ -203,30 +253,29 @@ impl ResponsesProvider {
         Ok(body)
     }
 
-    fn request_for(
-        &self,
-        credential: Option<&CodexCredential>,
-        body: &Value,
-    ) -> reqwest::RequestBuilder {
+    fn request_for(&self, tokens: Option<&Tokens>, body: &Value) -> reqwest::RequestBuilder {
         let req = self
             .client
             .post(format!("{}{}", self.base_url, self.path))
             .header("accept", "text/event-stream");
         let mut req = crate::json_body(req, body);
-        match (&self.auth, credential) {
-            (ResponsesAuth::Signed(signer), _) => req = signer(req, body),
-            (ResponsesAuth::Codex(_), Some(credential)) => {
+        if let Some(tokens) = tokens {
+            req = req.bearer_auth(&tokens.access_token);
+        }
+        match &self.auth {
+            ResponsesAuth::Signed(signer) => signer(req, body),
+            ResponsesAuth::ApiKey(key) => req.bearer_auth(key),
+            ResponsesAuth::OAuth(_) => req,
+            ResponsesAuth::ChatGpt(_) => {
                 req = req
-                    .bearer_auth(&credential.access_token)
                     .header("openai-beta", "responses=experimental")
                     .header("originator", ORIGINATOR);
-                if let Some(account) = &credential.account_id {
-                    req = req.header("chatgpt-account-id", account);
+                match tokens.and_then(account_id) {
+                    Some(account) => req.header("chatgpt-account-id", account),
+                    None => req,
                 }
             }
-            (ResponsesAuth::Codex(_), None) => {}
         }
-        req
     }
 }
 
@@ -563,7 +612,7 @@ impl Provider for ResponsesProvider {
         &self.model
     }
     fn supports_max_output_tokens(&self) -> bool {
-        false
+        self.is_generic()
     }
 
     async fn step(&self, request: StepRequest<'_>, cancel: &CancellationToken) -> StepOutcome {
@@ -578,24 +627,17 @@ impl Provider for ResponsesProvider {
             }
         };
 
-        let resolved = match &self.auth {
-            ResponsesAuth::Signed(_) => Ok(None),
-            ResponsesAuth::Codex(source) => source.resolve().await.map(Some),
+        let auth_failed = |source: &OAuthSource, e: AuthError| StepOutcome::Failed {
+            error: crate::auth_error(source, e),
+            partial: vec![],
         };
-        let mut credential = match resolved {
-            Ok(c) => c,
-            Err(e) => {
-                return StepOutcome::Failed {
-                    error: ProviderError {
-                        code: "PROVIDER",
-                        retry_after: None,
-                        message: auth_message(e),
-                        retryable: false,
-                    },
-                    partial: vec![],
-                }
+        let mut tokens = None;
+        if let Some(source) = self.auth.source() {
+            match source.resolve().await {
+                Ok(t) => tokens = Some(t),
+                Err(e) => return auth_failed(source, e),
             }
-        };
+        }
 
         let mut refreshed = false;
         let response = loop {
@@ -603,7 +645,7 @@ impl Provider for ResponsesProvider {
                 biased;
                 _ = cancel.cancelled() => return StepOutcome::Cancelled { partial: vec![] },
                 _ = crate::sse::idle_deadline(self.idle_timeout) => return StepOutcome::Failed { error: ProviderError { code: "TIMEOUT", retry_after: None, message: "TIMEOUT: waiting for provider response".into(), retryable: true }, partial: vec![] },
-                r = self.request_for(credential.as_ref(), &body).send() => r,
+                r = self.request_for(tokens.as_ref(), &body).send() => r,
             };
             let response = match sent {
                 Ok(r) => r,
@@ -616,26 +658,16 @@ impl Provider for ResponsesProvider {
             };
 
             let status = response.status();
-            if let (ResponsesAuth::Codex(source), reqwest::StatusCode::UNAUTHORIZED, false) =
-                (&self.auth, status, refreshed)
+            if let (Some(source), reqwest::StatusCode::UNAUTHORIZED, false) =
+                (self.auth.source(), status, refreshed)
             {
                 refreshed = true;
                 match source.handle_unauthorized().await {
-                    Ok(c) => {
-                        credential = Some(c);
+                    Ok(t) => {
+                        tokens = Some(t);
                         continue;
                     }
-                    Err(e) => {
-                        return StepOutcome::Failed {
-                            error: ProviderError {
-                                code: "PROVIDER",
-                                retry_after: None,
-                                message: auth_message(e),
-                                retryable: false,
-                            },
-                            partial: vec![],
-                        }
-                    }
+                    Err(e) => return auth_failed(source, e),
                 }
             }
             if !status.is_success() {
@@ -751,17 +783,5 @@ impl Provider for ResponsesProvider {
                 }
             }
         }
-    }
-}
-
-fn auth_message(e: AuthError) -> String {
-    match e {
-        AuthError::NoCredentials => {
-            "no ChatGPT credentials: run `rness auth login --provider openai-chatgpt`".to_string()
-        }
-        AuthError::InvalidGrant(detail) => format!(
-            "ChatGPT refresh token revoked or already used: run `rness auth login --provider openai-chatgpt` ({detail})"
-        ),
-        other => format!("auth: {other}"),
     }
 }

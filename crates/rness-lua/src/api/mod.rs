@@ -6,6 +6,7 @@
 //! host conveniences. Richer `ui` components land in M5.
 
 pub mod approval;
+pub mod auth;
 pub mod config;
 pub mod fs;
 pub mod http;
