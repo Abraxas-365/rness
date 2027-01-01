@@ -2224,6 +2224,16 @@ impl rness_tui::app::Backend for LocalBackend {
             .admit_image(session, data, media_type)
             .map_err(|e| e.to_string())
     }
+    fn cancel(&self, session: &SessionId) -> Vec<Vec<rness_protocol::events::ContentPart>> {
+        if let Some(queue) = self.deferred.lock().unwrap().get(session) {
+            queue.cancel.cancel();
+        }
+        self.sessions
+            .cancel_withdrawing(session)
+            .into_iter()
+            .map(|pending| pending.content)
+            .collect()
+    }
     fn complete(&self, session: &SessionId, text: String) {
         if let Some(start) = text.rfind('@').filter(|_| !text.starts_with('/')) {
             let cancel = tokio_util::sync::CancellationToken::new();

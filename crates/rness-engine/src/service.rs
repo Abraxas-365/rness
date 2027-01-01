@@ -2329,6 +2329,24 @@ impl SessionService {
         self.live(session).cancel.lock().unwrap().cancel();
     }
 
+    /// Cancel and hand back what the user typed that the running turn has
+    /// not committed (queued followups, pending steers), so an interactive
+    /// client can return it to the prompt instead of leaving it parked.
+    /// Withdrawn before the token fires: a step boundary cannot commit it.
+    pub fn cancel_withdrawing(&self, session: &SessionId) -> Vec<crate::inbox::Pending> {
+        let live = self.live(session);
+        let withdrawn = {
+            let mut inbox = live.inbox.lock().unwrap();
+            if inbox.phase() == Phase::Running {
+                inbox.withdraw_user()
+            } else {
+                Vec::new()
+            }
+        };
+        self.cancel(session);
+        withdrawn
+    }
+
     /// Compact the session: fold everything before the kept tail into a
     /// model-written summary and commit a `compaction/summary` checkpoint
     /// that shadows the folded span (dsh checkpoint model — the log stays

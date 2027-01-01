@@ -489,6 +489,40 @@ mod tests {
     }
 
     #[test]
+    fn restore_puts_withdrawn_input_before_the_draft_with_images() {
+        let model = crate::app::Model::new("s".into(), "m".into());
+        let theme = crate::theme::Theme::default();
+        let ctx = Ctx {
+            model: &model,
+            theme: &theme,
+        };
+        let mut input = Input::new();
+        let image = |id: &str| serde_json::json!({"id":id,"media_type":"image/png","width":2,"height":2,"bytes":20});
+        input.on_action(&ctx, "input:image-added", &image("draft-img"));
+        input.on_paste(&ctx, "draft");
+        input.on_action(
+            &ctx,
+            "input:restore",
+            &serde_json::json!({"text":"queued one\n\nsteer two","images":[image("queued-img")]}),
+        );
+        assert_eq!(
+            input
+                .images
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["queued-img", "draft-img"]
+        );
+        let outcome = input.on_key(&ctx, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(&outcome.actions[..], [Action::SubmitImages(text, images)]
+                if text == "queued one\n\nsteer two\n\ndraft" && images.len() == 2),
+            "{:?}",
+            outcome.actions
+        );
+    }
+
+    #[test]
     fn image_draft_survives_editor_and_clears_only_on_success() {
         let model = crate::app::Model::new("s".into(), "m".into());
         let theme = crate::theme::Theme::default();
@@ -1162,6 +1196,37 @@ impl Component for Input {
                 .selected_paste()
                 .map(|(id, text)| (id, text.to_owned()));
             self.preview_scroll = 0;
+            return;
+        }
+        if name == "input:restore" {
+            // Withdrawn queued input goes back ahead of the current draft
+            // (it was typed first); the draft's images keep their blocks.
+            if self.image_session.as_ref() != Some(&ctx.model.session) {
+                self.images.clear();
+                self.editor.clear_images();
+            }
+            self.image_session = Some(ctx.model.session.clone());
+            let draft = self.editor.text();
+            let kept: Vec<_> = std::mem::take(&mut self.images);
+            let restored = serde_json::from_value::<Vec<rness_protocol::events::ImageRef>>(
+                payload["images"].clone(),
+            )
+            .unwrap_or_default();
+            self.editor = Editor::new();
+            self.editor
+                .insert_str(payload["text"].as_str().unwrap_or_default());
+            for image in restored.into_iter().chain(kept) {
+                self.editor.insert_image(&image.id);
+                self.images.push(image);
+            }
+            if !draft.trim().is_empty() {
+                self.editor.insert_str(&format!("\n\n{draft}"));
+            }
+            self.selected_image = self.images.len().saturating_sub(1);
+            self.preview = None;
+            self.scroll_top = 0;
+            self.history_index = None;
+            self.dismissed = true;
             return;
         }
         if name == "input:prompt-edited" {

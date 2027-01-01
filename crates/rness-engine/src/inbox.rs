@@ -147,6 +147,21 @@ impl Inbox {
     pub fn has_followups(&self) -> bool {
         !self.followups.is_empty()
     }
+
+    /// Withdraw what the user typed and no turn has committed yet (queued
+    /// followups and pending steers, steers first since they were due
+    /// sooner). Engine-sourced input (jobs, agents, injects) stays.
+    pub fn withdraw_user(&mut self) -> Vec<Pending> {
+        let mut taken = Vec::new();
+        for queue in [&mut self.steers, &mut self.followups] {
+            let (user, rest): (Vec<_>, Vec<_>) = std::mem::take(queue)
+                .into_iter()
+                .partition(|p| p.source.is_none() && p.intent != UserIntent::Inject);
+            *queue = rest.into();
+            taken.extend(user);
+        }
+        taken
+    }
 }
 
 #[cfg(test)]
@@ -223,5 +238,28 @@ mod tests {
         assert_eq!(inbox.peek_followup().unwrap().content, text("parked"));
         assert_eq!(inbox.pop_followup().unwrap().content, text("parked"));
         assert_eq!(inbox.pop_followup().unwrap().content, text("newer"));
+    }
+
+    #[test]
+    fn withdraw_user_takes_typed_input_and_keeps_engine_input() {
+        let mut inbox = Inbox::default();
+        inbox.set_phase(Phase::Running);
+        inbox.submit(UserIntent::Followup, text("queued"));
+        inbox.submit(UserIntent::Steer, text("steer"));
+        inbox.submit(UserIntent::Inject, text("inject"));
+        inbox.submit_sourced(
+            UserIntent::Followup,
+            text("job done"),
+            Some(rness_protocol::events::MessageSource::ExternalPrompt { id: "p1".into() }),
+        );
+        let taken: Vec<_> = inbox
+            .withdraw_user()
+            .into_iter()
+            .map(|p| p.content)
+            .collect();
+        assert_eq!(taken, [text("steer"), text("queued")]);
+        assert_eq!(inbox.drain_steers()[0].content, text("inject"));
+        assert_eq!(inbox.pop_followup().unwrap().content, text("job done"));
+        assert!(inbox.withdraw_user().is_empty());
     }
 }

@@ -41,6 +41,16 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
     fn complete(&self, _session: &SessionId, _text: String) {}
+    /// Cancel the running turn and return the user input it had not
+    /// committed yet (queued followups, pending steers), oldest delivery
+    /// first, for the prompt to offer again. Backends that cannot withdraw
+    /// leave it parked in the engine.
+    fn cancel(&self, session: &SessionId) -> Vec<Vec<ContentPart>> {
+        self.request(ClientRequest::Cancel {
+            session: session.clone(),
+        });
+        Vec::new()
+    }
     fn command_running(&self, _session: &SessionId) -> bool {
         false
     }
@@ -719,6 +729,61 @@ impl App {
                 content,
                 source: None,
             });
+        }
+    }
+
+    /// Return input withdrawn by a cancel to the prompt (ahead of any draft
+    /// typed since, in delivery order) and drop its pending placeholders.
+    fn restore_withdrawn(&mut self, withdrawn: Vec<Vec<ContentPart>>) {
+        if withdrawn.is_empty() {
+            return;
+        }
+        let mut texts = Vec::new();
+        let mut images = Vec::new();
+        for content in &withdrawn {
+            if let Some(i) = self
+                .model
+                .pending
+                .iter()
+                .position(|p| &p.content == content)
+            {
+                self.model.pending.remove(i);
+            }
+            let text = content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.trim().is_empty() {
+                texts.push(text);
+            }
+            images.extend(content.iter().filter_map(|part| match part {
+                ContentPart::Image { attachment } => Some(attachment.clone()),
+                _ => None,
+            }));
+        }
+        self.apply(Action::Custom(
+            "input:restore".into(),
+            serde_json::json!({"text": texts.join("\n\n"), "images": images}),
+        ));
+        for image in images {
+            let thumbnail = self
+                .backend
+                .read_image(&self.model.session, &image.id)
+                .and_then(|bytes| image::load_from_memory(&bytes).map_err(|e| e.to_string()))
+                .map(|img| {
+                    img.thumbnail(160.min(img.width()), 80.min(img.height()))
+                        .to_rgba8()
+                });
+            if let Ok(thumb) = thumbnail {
+                self.apply(Action::Custom(
+                    "input:image-thumbnail".into(),
+                    serde_json::json!({"id":image.id,"width":thumb.width(),"height":thumb.height(),"pixels":thumb.into_raw()}),
+                ));
+            }
         }
     }
 
@@ -1581,9 +1646,8 @@ impl App {
             Action::Cancel => {
                 self.input_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.backend.request(ClientRequest::Cancel {
-                    session: self.model.session.clone(),
-                });
+                let withdrawn = self.backend.cancel(&self.model.session);
+                self.restore_withdrawn(withdrawn);
             }
             Action::Quit => {
                 let confirmed = self
@@ -2812,6 +2876,46 @@ mod tests {
         assert!(app.model.pending.is_empty());
         assert!(
             matches!(app.model.entries.last(), Some(Entry::User { content, .. }) if *content == text("now"))
+        );
+    }
+
+    #[test]
+    fn cancel_returns_withdrawn_input_to_the_prompt() {
+        struct Withdraw(std::sync::Mutex<Vec<ClientRequest>>);
+        impl Backend for Withdraw {
+            fn request(&self, request: ClientRequest) {
+                self.0.lock().unwrap().push(request);
+            }
+            fn history(&self, _: &SessionId) -> History {
+                prior_history("s")
+            }
+            fn cancel(&self, _: &SessionId) -> Vec<Vec<ContentPart>> {
+                let mut withdrawn = Vec::new();
+                for request in self.0.lock().unwrap().drain(..) {
+                    if let ClientRequest::Send { content, .. } = request {
+                        withdrawn.push(content);
+                    }
+                }
+                withdrawn
+            }
+        }
+        let mut slots = Slots::default();
+        crate::modules::input::install(&mut slots);
+        let backend = Arc::new(Withdraw(Default::default()));
+        let mut app = App::new(Model::new("s".into(), "m".into()), slots, backend.clone());
+        app.model.busy = true;
+        app.apply(Action::Submit("first".into()));
+        app.apply(Action::Steer("second".into()));
+        assert_eq!(app.model.pending.len(), 2);
+        app.on_term_event(TermEvent::Paste("draft".into()));
+
+        app.apply(Action::Cancel);
+        assert!(app.model.pending.is_empty(), "no stale placeholders");
+        app.model.busy = false;
+        let actions = app.route_key(KeyEvent::from(crossterm::event::KeyCode::Enter));
+        assert!(
+            matches!(actions.as_slice(), [Action::Submit(text)] if text == "first\n\nsecond\n\ndraft"),
+            "{actions:?}"
         );
     }
 

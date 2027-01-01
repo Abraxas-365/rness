@@ -10,7 +10,14 @@ These are user-input actions only: background job notices and continuable-agent
 answers still automatically reach the next step, independently of queued user
 messages. This feature does not add queue persistence, editing, or a queue panel.
 Pending user inputs remain in memory until consumed; restarting can lose them.
-Cancellation/failure parks the pending queue instead of automatically draining it.
+While a turn runs, the TUI shows each pending input below the conversation,
+labelled `queued · after this turn` or `steer · next step`, until it is committed.
+
+Cancelling from the TUI (**Ctrl+C**) returns the pending queued and steered
+messages to the prompt, in delivery order and ahead of any draft, so they can be
+sent again, edited or deleted; nothing is sent automatically. Background job and
+agent input is not withdrawn. Other clients (HTTP, ACP) and failed turns park the
+pending queue instead: it is delivered before the next message sent.
 
 ## Lua configuration
 

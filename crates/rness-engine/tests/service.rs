@@ -1141,6 +1141,55 @@ async fn parked_followups_precede_a_newer_message_after_cancel() {
     assert_eq!(svc.phase(&sid), Phase::Idle);
 }
 
+/// An interactive cancel withdraws the user's queued followups and pending
+/// steers (handed back for the prompt) instead of parking them: none is
+/// committed and a later message does not replay them.
+#[tokio::test]
+async fn cancel_withdrawing_hands_back_queued_user_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider = Scripted::gated(scripted_answers(3), Arc::clone(&gate));
+    let svc = service(dir.path(), provider.clone());
+    let sid = svc.create(None).unwrap();
+
+    svc.send(&sid, UserIntent::Followup, text("start")).unwrap();
+    while svc.phase(&sid) != Phase::Running {
+        tokio::task::yield_now().await;
+    }
+    svc.send(&sid, UserIntent::Followup, text("q1")).unwrap();
+    svc.send(&sid, UserIntent::Steer, text("s1")).unwrap();
+    let withdrawn: Vec<_> = svc
+        .cancel_withdrawing(&sid)
+        .into_iter()
+        .map(|p| p.content)
+        .collect();
+    assert_eq!(withdrawn, [text("s1"), text("q1")]);
+    svc.join(&sid).await;
+    assert_eq!(svc.phase(&sid), Phase::Idle);
+    assert!(
+        svc.cancel_withdrawing(&sid).is_empty(),
+        "idle: nothing to withdraw"
+    );
+
+    gate.add_permits(10);
+    svc.send(&sid, UserIntent::Followup, text("after")).unwrap();
+    svc.join(&sid).await;
+    let users: Vec<String> = svc
+        .store()
+        .history(&sid)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.event {
+            SessionEvent::UserMessage(UserMessage { content, .. }) => match &content[0] {
+                ContentPart::Text { text } => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users, ["start", "after"]);
+}
+
 #[tokio::test]
 async fn sessions_run_independently() {
     let dir = tempfile::tempdir().unwrap();
