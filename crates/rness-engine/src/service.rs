@@ -1836,22 +1836,39 @@ impl SessionService {
     /// Steer a turn that is already running: the content reaches the model at
     /// its next step boundary (a steer accepted during the final step runs as
     /// its own turn in the same burst). Never starts a turn: false means the
-    /// session is idle and the caller must prompt instead. Plain chat input,
-    /// never a slash command — for external clients (ACP `_rness/steer`) whose
-    /// prompt is still waiting on this burst.
+    /// session is idle and the caller must prompt instead. Plain chat input
+    /// (text and images admitted to this session), never a slash command —
+    /// for external clients (ACP `_session/steering`) whose prompt is still
+    /// waiting on this burst.
     pub fn steer_running(
         &self,
         session: &SessionId,
         content: Vec<ContentPart>,
     ) -> Result<bool, ServiceError> {
-        if content.is_empty()
+        let meaningful = content.iter().any(|part| match part {
+            ContentPart::Text { text } => !text.trim().is_empty(),
+            _ => true,
+        });
+        if !meaningful
             || content
                 .iter()
-                .any(|part| !matches!(part, ContentPart::Text { text } if !text.trim().is_empty()))
+                .any(|part| !matches!(part, ContentPart::Text { .. } | ContentPart::Image { .. }))
         {
             return Err(ServiceError::InvalidConfig(
-                "a steer must be nonempty text".into(),
+                "a steer must be nonempty text or images".into(),
             ));
+        }
+        for part in &content {
+            if let ContentPart::Image { attachment } = part {
+                let images = self.images.get().ok_or_else(|| {
+                    ServiceError::InvalidConfig("image storage is not configured".into())
+                })?;
+                if !images.admitted_for_session(session, &attachment.id) {
+                    return Err(ServiceError::InvalidConfig(
+                        "image was not uploaded to this session".into(),
+                    ));
+                }
+            }
         }
         if self.closing.lock().unwrap().contains(session) {
             return Ok(false);

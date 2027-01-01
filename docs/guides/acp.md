@@ -36,13 +36,46 @@ Example Zed configuration:
 | `session/resume` | Like `load`, without the replay. |
 | `session/list` | Root sessions that are not open or running, newest first, optionally filtered by `cwd`. Pages of 100 with an opaque `nextCursor`. |
 | `session/close` | Cancels any running prompt and forgets the session on this connection. The log is kept. |
-| `session/prompt` | Accepts `text`, `resource_link` (flattened to `[name](uri)`), text `resource`, and `image` (PNG, JPEG, WebP or GIF as canonical base64; refused when the session's model declares `image_input = false`). Every block is checked before any image is stored. `audio` and blob resources are rejected. Only one prompt can be in flight per session; a second one gets `-32602`. Slash commands work and answer with a single `agent_message_chunk`. |
+| `session/prompt` | Accepts `text`, `resource_link` (flattened to `[name](uri)`), text `resource`, and `image` (PNG, JPEG, WebP or GIF as canonical base64; refused when the session's model declares `image_input = false`). Every block is checked before any image is stored. `audio` and blob resources are rejected. Only one prompt can be in flight per session; a second one gets `-32602`. A prompt sent while a turn started by a steer runs waits for that turn. Slash commands work and answer with a single `agent_message_chunk`. |
 | `session/cancel` | Stops the running turn. The prompt then answers with `stopReason: "cancelled"`. |
 | `session/set_config_option` | `model` (a `provider/model` value) or `reasoning_effort` (see below). Unknown options and values get `-32602`. |
+| `_session/steering` | Adds input to the running turn (see [Steering](#steering)). |
 
 The agent reports each session's `title` through `session_info_update`.
 
 An unknown or unopened `sessionId` gets `-32602` (`unknown session: …`).
+
+### Steering
+
+rness implements `_session/steering`, the pre-standard ACP extension that
+codex-acp and claude-agent-acp also ship
+([proposal](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261)).
+`initialize` advertises it as `_meta.steering.supported: true`.
+
+```json
+{
+  "sessionId": "…",
+  "prompt": [{ "type": "text", "text": "Use the v2 API instead" }],
+  "_meta": { "steering": { "idleBehavior": "promptRequired" } }
+}
+```
+
+`prompt` takes the same blocks as `session/prompt`, images included; an
+image for a model that declares `image_input = false` gets `-32600`. `_meta`
+is optional and may be `null`; any `idleBehavior` other than
+`"promptRequired"` gets `-32602`. Steers for one session run one at a time,
+in arrival order. A steer sent right after a `session/prompt` waits up to
+5 s for that prompt's turn to start.
+
+| `outcome` | Meaning |
+|---|---|
+| `injected` | The input joined the running turn. The model sees it at its next step, and the original `session/prompt` still owns the output and the final answer. |
+| `startedNewTurn` | No turn was running and the client did not opt in: the steer started a turn of its own. Its output arrives as ordinary session updates; nothing answers for it. Later steers join it, and a `session/prompt` waits for it to end. |
+| `promptRequired` | With `reason: "noRunningTurn"`, only with the `promptRequired` opt-in: no turn can take the input. Nothing was consumed; send it with `session/prompt`. |
+
+The older rness method `_rness/steer` (advertised as
+`agentCapabilities._meta.rness.steer`) still works. It behaves like
+`_session/steering` with `promptRequired` and answers `{"steered": bool}`.
 
 ### Config options
 

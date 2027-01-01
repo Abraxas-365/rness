@@ -764,6 +764,62 @@ async fn image_prompts_follow_the_session_model() {
         refused["error"]["message"],
         "Invalid params: model \"beta/b1\" does not declare image input"
     );
+    let steer = client
+        .call(rness_acp::STEERING_METHOD, prompt(PNG, "image/png"))
+        .await;
+    assert_eq!(steer["error"]["code"], -32600, "{steer}");
+}
+
+/// An image steer reaches the running turn as part of the steered message.
+#[tokio::test(flavor = "multi_thread")]
+async fn steering_carries_images_into_the_running_turn() {
+    let go = Arc::new(tokio::sync::Notify::new());
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(Noop));
+    let provider = Arc::new(SteerProbe {
+        go: go.clone(),
+        steps: AtomicUsize::new(0),
+        seen: Default::default(),
+    });
+    let mut client = start_with(provider, tools, false, alpha());
+    client
+        .call("initialize", json!({"protocolVersion": 1}))
+        .await;
+    let session = client.new_session().await;
+    let prompt = client
+        .request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "primero"}]}),
+        )
+        .await;
+    let steer = client
+        .call(
+            rness_acp::STEERING_METHOD,
+            json!({"sessionId": session, "prompt": [
+                {"type": "text", "text": "mira"},
+                {"type": "image", "data": PNG, "mimeType": "image/png"},
+            ]}),
+        )
+        .await;
+    assert_eq!(steer["result"], json!({"outcome": "injected"}), "{steer}");
+    go.notify_one();
+    let (_, response) = client.until_response(prompt).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let steered = client
+        .sessions
+        .store()
+        .history(&session)
+        .unwrap()
+        .iter()
+        .find_map(|e| match &e.event {
+            SessionEvent::UserMessage(m) if m.intent == UserIntent::Steer => {
+                Some(m.content.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(&steered[0], ContentPart::Text { text } if text == "mira"));
+    assert!(matches!(&steered[1], ContentPart::Image { .. }));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1608,20 +1664,33 @@ async fn steer_reaches_the_running_turn_of_the_inflight_prompt() {
     let init = client
         .call("initialize", json!({"protocolVersion": 1}))
         .await;
+    assert_eq!(init["result"]["_meta"]["steering"]["supported"], true);
     assert_eq!(
         init["result"]["agentCapabilities"]["_meta"]["rness"]["steer"],
         true
     );
     let session = client.new_session().await;
+    let opt_in = json!({"steering": {"idleBehavior": "promptRequired"}});
 
-    // Idle: nothing to steer, the client must prompt instead.
+    // Idle + promptRequired: the input stays with the client.
     let idle = client
+        .call(
+            rness_acp::STEERING_METHOD,
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "temprano"}], "_meta": opt_in}),
+        )
+        .await;
+    assert_eq!(
+        idle["result"],
+        json!({"outcome": "promptRequired", "reason": "noRunningTurn"}),
+        "{idle}"
+    );
+    let legacy = client
         .call(
             rness_acp::STEER_METHOD,
             json!({"sessionId": session, "prompt": [{"type": "text", "text": "temprano"}]}),
         )
         .await;
-    assert_eq!(idle["result"], json!({"steered": false}), "{idle}");
+    assert_eq!(legacy["result"], json!({"steered": false}), "{legacy}");
 
     let prompt = client
         .request(
@@ -1632,11 +1701,11 @@ async fn steer_reaches_the_running_turn_of_the_inflight_prompt() {
     // Sent right behind the prompt: the steer waits for its turn to start.
     let steer = client
         .call(
-            rness_acp::STEER_METHOD,
-            json!({"sessionId": session, "prompt": [{"type": "text", "text": "y además esto"}]}),
+            rness_acp::STEERING_METHOD,
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "y además esto"}], "_meta": null}),
         )
         .await;
-    assert_eq!(steer["result"], json!({"steered": true}), "{steer}");
+    assert_eq!(steer["result"], json!({"outcome": "injected"}), "{steer}");
     go.notify_one();
 
     let (_, response) = client.until_response(prompt).await;
@@ -1661,16 +1730,94 @@ async fn steer_reaches_the_running_turn_of_the_inflight_prompt() {
 
     let bad = client
         .call(
-            rness_acp::STEER_METHOD,
+            rness_acp::STEERING_METHOD,
             json!({"sessionId": session, "prompt": [{"type": "text", "text": "  "}]}),
         )
         .await;
     assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    let mode = client
+        .call(
+            rness_acp::STEERING_METHOD,
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "x"}], "_meta": {"steering": {"idleBehavior": "queue"}}}),
+        )
+        .await;
+    assert_eq!(mode["error"]["code"], -32602, "{mode}");
     let unknown = client
         .call(
-            rness_acp::STEER_METHOD,
+            rness_acp::STEERING_METHOD,
             json!({"sessionId": "nope", "prompt": [{"type": "text", "text": "x"}]}),
         )
         .await;
     assert!(unknown["error"].is_object(), "{unknown}");
+}
+
+/// Without the opt-in, a steer on an idle session starts a turn of its own
+/// (`startedNewTurn`); its output arrives as session updates, later steers
+/// join it, and a client prompt sent meanwhile waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_steer_starts_a_turn_the_client_can_keep_steering() {
+    let go = Arc::new(tokio::sync::Notify::new());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tools = Arc::new(ToolRegistry::default());
+    tools.register(Arc::new(Noop));
+    let provider = Arc::new(SteerProbe {
+        go: go.clone(),
+        steps: AtomicUsize::new(0),
+        seen: seen.clone(),
+    });
+    let mut client = start(provider, tools, false);
+    client
+        .call("initialize", json!({"protocolVersion": 1}))
+        .await;
+    let session = client.new_session().await;
+
+    let started = client
+        .call(
+            rness_acp::STEERING_METHOD,
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "arranca"}]}),
+        )
+        .await;
+    assert_eq!(
+        started["result"],
+        json!({"outcome": "startedNewTurn"}),
+        "{started}"
+    );
+    let joined = client
+        .call(
+            rness_acp::STEERING_METHOD,
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "y esto"}]}),
+        )
+        .await;
+    assert_eq!(joined["result"], json!({"outcome": "injected"}), "{joined}");
+    // A client prompt waits for the steered turn instead of failing.
+    let prompt = client
+        .request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "después"}]}),
+        )
+        .await;
+    go.notify_one();
+    let (updates, response) = client.until_response(prompt).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert!(
+        updates
+            .iter()
+            .any(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk"),
+        "the steered turn's output streams as session updates: {updates:?}"
+    );
+    let users: Vec<String> = client
+        .sessions
+        .store()
+        .history(&session)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.event {
+            SessionEvent::UserMessage(m) => match &m.content[0] {
+                ContentPart::Text { text } => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users, ["arranca", "y esto", "después"]);
 }

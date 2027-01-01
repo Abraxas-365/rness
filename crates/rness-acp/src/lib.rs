@@ -26,7 +26,7 @@ pub mod rpc;
 pub mod updates;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -51,10 +51,18 @@ use tokio::sync::mpsc;
 use rpc::{Peer, RpcError};
 
 pub const PROTOCOL_VERSION: u64 = 1;
-/// ACP extension method: steer the running turn (see `AcpAgent::steer`).
+/// ACP extension method shared with codex-acp and claude-agent-acp: add input
+/// to a running turn (see `AcpAgent::steering`).
+pub const STEERING_METHOD: &str = "_session/steering";
+/// rness's own name for steering, with a `{steered: bool}` answer; kept for
+/// clients written against it.
 pub const STEER_METHOD: &str = "_rness/steer";
 /// How long a steer waits for an in-flight prompt's turn to start.
 const STEER_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// `Open::prompting` states.
+const IDLE: u8 = 0;
+const PROMPT: u8 = 1;
+const STEERED: u8 = 2;
 const LIST_PAGE: usize = 100;
 
 /// Identity and capability switches chosen by the composition root.
@@ -85,14 +93,19 @@ struct Open {
     /// Last session-log event already reported to the client. The lock
     /// also serializes flushes so updates leave in log order.
     cursor: Mutex<Option<EventId>>,
-    /// A `session/prompt` is in flight (ACP allows one per session).
-    prompting: AtomicBool,
+    /// Who runs the session's prompt: [`IDLE`], a client `session/prompt`
+    /// ([`PROMPT`], ACP allows one per session) or a steer that found the
+    /// session idle ([`STEERED`]; a client prompt waits for it).
+    prompting: AtomicU8,
     /// `session/prompt` requests read off the wire and not yet answered.
     /// Counted in arrival order (before the request task runs), so a steer
     /// sent after a prompt always knows that prompt exists.
     prompts: AtomicUsize,
     /// The client sent `session/cancel` for the in-flight prompt.
     cancelled: AtomicBool,
+    /// Receiver of the last steer read off the wire: the next steer waits
+    /// on it, so steers for one session run one at a time in arrival order.
+    steer_tail: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     /// A flush is already queued for the pump.
     wake: AtomicBool,
     /// MCP servers the client attached to this session.
@@ -249,14 +262,32 @@ impl AcpAgent {
             None => self.notification(&method, &params),
             Some(id) => {
                 let agent = Arc::clone(self);
-                let counted = (method == "session/prompt")
-                    .then(|| params.get("sessionId").and_then(Value::as_str))
-                    .flatten()
+                let open = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
                     .and_then(|session| self.opened(session));
+                let counted = open.clone().filter(|_| method == "session/prompt");
                 if let Some(open) = &counted {
                     open.prompts.fetch_add(1, Ordering::SeqCst);
                 }
+                let steer_turn = open
+                    .filter(|_| method == STEERING_METHOD || method == STEER_METHOD)
+                    .map(|open| {
+                        let (done, next) = tokio::sync::oneshot::channel::<()>();
+                        let previous = open.steer_tail.lock().unwrap().replace(next);
+                        (previous, done)
+                    });
                 tokio::spawn(async move {
+                    // Held until answered: dropping it lets the next steer run.
+                    let _steer_done = match steer_turn {
+                        Some((previous, done)) => {
+                            if let Some(previous) = previous {
+                                let _ = previous.await;
+                            }
+                            Some(done)
+                        }
+                        None => None,
+                    };
                     let result = agent.request(&method, params).await;
                     agent.peer.respond(id, result);
                     if let Some(open) = counted {
@@ -287,7 +318,8 @@ impl AcpAgent {
             "session/close" => self.close_session(&params).await,
             "session/prompt" => self.prompt(&params).await,
             "session/set_config_option" => self.set_config_option(&params),
-            STEER_METHOD => self.steer(&params).await,
+            STEERING_METHOD => self.steering(&params).await,
+            STEER_METHOD => self.legacy_steer(&params).await,
             other => Err(RpcError::method_not_found(other)),
         }
     }
@@ -307,11 +339,10 @@ impl AcpAgent {
                     "embeddedContext": true,
                 },
                 "sessionCapabilities": { "close": {}, "list": {}, "resume": {} },
-                // ACP extension: `_rness/steer` adds input to the turn an
-                // in-flight `session/prompt` is running.
                 "_meta": { "rness": { "steer": true } },
             },
             "authMethods": [],
+            "_meta": { "steering": { "supported": true } },
         })
     }
 
@@ -481,7 +512,7 @@ impl AcpAgent {
         let session = session_param(params)?;
         let open = self.open.lock().unwrap().remove(&session);
         if let Some(open) = open {
-            if open.prompting.load(Ordering::SeqCst) {
+            if open.prompting.load(Ordering::SeqCst) != IDLE {
                 open.cancelled.store(true, Ordering::SeqCst);
                 self.sessions.cancel(&session);
             }
@@ -601,15 +632,48 @@ impl AcpAgent {
             .and_then(Value::as_array)
             .ok_or_else(|| RpcError::invalid_params("prompt must be an array"))?;
         let content = self.prompt_content(&session, blocks)?;
-        if open.prompting.swap(true, Ordering::SeqCst) {
-            return Err(RpcError::invalid_params(
-                "a prompt is already in flight for this session",
-            ));
+        // A turn a steer started is not this client's prompt: wait it out.
+        loop {
+            match open
+                .prompting
+                .compare_exchange(IDLE, PROMPT, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(STEERED) => {}
+                Err(_) => {
+                    return Err(RpcError::invalid_params(
+                        "a prompt is already in flight for this session",
+                    ))
+                }
+            }
+            if !self
+                .opened(&session)
+                .is_some_and(|o| Arc::ptr_eq(&o, &open))
+            {
+                return Err(RpcError::invalid_request(format!(
+                    "session {session} is closed"
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let _done = ClearOnDrop(&open.prompting);
+        self.run_prompt(&session, &open, content, None).await
+    }
+
+    /// Run `content` as the session's prompt until its burst ends; the caller
+    /// already claimed `open.prompting`. `started` fires once the engine
+    /// accepted it (a turn runs or a command ran).
+    async fn run_prompt(
+        &self,
+        session: &SessionId,
+        open: &Open,
+        content: Vec<ContentPart>,
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<Value, RpcError> {
+        let session = session.clone();
+        let _done = ReleaseOnDrop(&open.prompting);
         open.cancelled.store(false, Ordering::SeqCst);
         // Everything committed before this prompt was already reported.
-        self.reset_cursor(&session, &open);
+        self.reset_cursor(&session, open);
 
         // Subscribe before sending so the end of the burst cannot be missed.
         let (end_tx, mut end_rx) = mpsc::unbounded_channel::<Option<TurnOutcome>>();
@@ -639,10 +703,13 @@ impl AcpAgent {
             Ok(disposition) => disposition,
             Err(e) => return Err(service_error(e)),
         };
+        if let Some(started) = started {
+            let _ = started.send(());
+        }
         let mut outcome = None;
         match disposition {
             Disposition::Command(result) => {
-                self.flush(&session, &open);
+                self.flush(&session, open);
                 if !result.message.is_empty() {
                     self.update(
                         &session,
@@ -666,7 +733,7 @@ impl AcpAgent {
             },
         }
         // The burst is over: report the rest of the log, then answer.
-        let committed = self.flush(&session, &open);
+        let committed = self.flush(&session, open);
         if open.cancelled.load(Ordering::SeqCst) || outcome == Some(TurnOutcome::Cancelled) {
             return Ok(json!({ "stopReason": "cancelled" }));
         }
@@ -693,55 +760,120 @@ impl AcpAgent {
         }))
     }
 
-    /// `_rness/steer {sessionId, prompt}`: hand text to the turn the client's
-    /// in-flight `session/prompt` is running; the model sees it at its next
-    /// step and that prompt answers when the whole burst ends. `steered:
-    /// false` means no turn is running (send `session/prompt` instead).
-    async fn steer(&self, params: &Value) -> Result<Value, RpcError> {
+    /// `_session/steering {sessionId, prompt, _meta?}` (the codex-acp /
+    /// claude-agent-acp convention): add input to the running turn, which
+    /// keeps owning its output and its `session/prompt` answer.
+    /// - `injected`: the model sees the input at its next step.
+    /// - `promptRequired` (`_meta.steering.idleBehavior: "promptRequired"`):
+    ///   no turn can take it; the input is left with the client.
+    /// - `startedNewTurn` (default when idle): the input started a turn of
+    ///   its own; its output arrives as ordinary session updates.
+    async fn steering(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
         let session = session_param(params)?;
         let open = self.require_open(&session)?;
+        let prompt_required = match params.pointer("/_meta/steering/idleBehavior") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(mode)) if mode == "promptRequired" => true,
+            Some(other) => {
+                return Err(RpcError::invalid_params(format!(
+                    "unsupported steering idleBehavior: {other}"
+                )))
+            }
+        };
         let blocks = params
             .get("prompt")
             .and_then(Value::as_array)
             .ok_or_else(|| RpcError::invalid_params("prompt must be an array"))?;
-        let mut text = String::new();
-        for block in blocks {
-            match prompt_part(block, false)? {
-                Part::Text(part) => text.push_str(&part),
-                Part::Image(..) => {
-                    return Err(RpcError::invalid_params("steers are text only"));
-                }
-            }
+        let has_image = blocks
+            .iter()
+            .any(|block| block.get("type").and_then(Value::as_str) == Some("image"));
+        if has_image && self.config.images {
+            // Like codex-acp: an image the model cannot take is an invalid request.
+            self.require_image_model(&session)
+                .map_err(|error| RpcError::new(rpc::INVALID_REQUEST, error.message))?;
         }
-        if text.trim().is_empty() {
-            return Err(RpcError::invalid_params("empty prompt"));
-        }
+        let content = self.prompt_content(&session, blocks)?;
         // A prompt read before this steer may still be entering the engine:
-        // wait for its turn instead of answering "not running" while it is
-        // about to. No prompt pending means nothing to steer.
+        // give its turn time to start before deciding no turn can take it.
         let deadline = tokio::time::Instant::now() + STEER_ADMISSION_WAIT;
         loop {
-            if open.prompts.load(Ordering::SeqCst) == 0 {
-                return Ok(json!({ "steered": false }));
+            if !self
+                .opened(&session)
+                .is_some_and(|o| Arc::ptr_eq(&o, &open))
+            {
+                return Err(RpcError::invalid_request(format!(
+                    "session {session} is closed"
+                )));
             }
-            let content = vec![ContentPart::Text { text: text.clone() }];
             if self
                 .sessions
-                .steer_running(&session, content)
+                .steer_running(&session, content.clone())
                 .map_err(service_error)?
             {
-                return Ok(json!({ "steered": true }));
+                return Ok(json!({ "outcome": "injected" }));
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(json!({ "steered": false }));
+            let in_flight = open.prompts.load(Ordering::SeqCst) > 0
+                || open.prompting.load(Ordering::SeqCst) != IDLE;
+            if prompt_required && (!in_flight || tokio::time::Instant::now() >= deadline) {
+                return Ok(json!({ "outcome": "promptRequired", "reason": "noRunningTurn" }));
+            }
+            // Idle: this steer becomes the session's prompt. Otherwise wait
+            // for the in-flight prompt to take it or finish.
+            if !in_flight
+                && open
+                    .prompting
+                    .compare_exchange(IDLE, STEERED, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                return self.start_steered_turn(&session, &open, content).await;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
 
+    /// Run a steer that found the session idle as a prompt nobody awaits
+    /// (`open.prompting` already claimed); answers once its turn is running.
+    async fn start_steered_turn(
+        self: &Arc<Self>,
+        session: &SessionId,
+        open: &Arc<Open>,
+        content: Vec<ContentPart>,
+    ) -> Result<Value, RpcError> {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        // Counted like a wire prompt, so later steers join this turn.
+        open.prompts.fetch_add(1, Ordering::SeqCst);
+        let (agent, open, session) = (Arc::clone(self), Arc::clone(open), session.clone());
+        let task = tokio::spawn(async move {
+            let result = agent
+                .run_prompt(&session, &open, content, Some(started_tx))
+                .await;
+            open.prompts.fetch_sub(1, Ordering::SeqCst);
+            if let Err(error) = &result {
+                tracing::warn!(%session, message = %error.message, "steered turn failed");
+            }
+            result
+        });
+        match started_rx.await {
+            Ok(()) => Ok(json!({ "outcome": "startedNewTurn" })),
+            Err(_) => match task.await {
+                Ok(Err(error)) => Err(error),
+                _ => Err(RpcError::internal("the steered turn did not start")),
+            },
+        }
+    }
+
+    /// `_rness/steer {sessionId, prompt}`: `_session/steering` with
+    /// `promptRequired`, answered as `{steered: bool}`.
+    async fn legacy_steer(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
+        let mut params = params.clone();
+        params["_meta"] = json!({ "steering": { "idleBehavior": "promptRequired" } });
+        let answer = self.steering(&params).await?;
+        Ok(json!({ "steered": answer["outcome"] == "injected" }))
+    }
+
     fn cancel(&self, session: &str) {
         if let Some(open) = self.opened(session) {
-            if open.prompting.load(Ordering::SeqCst) {
+            if open.prompting.load(Ordering::SeqCst) != IDLE {
                 open.cancelled.store(true, Ordering::SeqCst);
                 self.sessions.cancel(&session.to_string());
             }
@@ -837,7 +969,9 @@ impl AcpAgent {
             _ => return,
         };
         if let Some(open) = self.opened(session) {
-            if open.prompting.load(Ordering::SeqCst) && !open.wake.swap(true, Ordering::SeqCst) {
+            if open.prompting.load(Ordering::SeqCst) != IDLE
+                && !open.wake.swap(true, Ordering::SeqCst)
+            {
                 let _ = self.wake_tx.send(session.clone());
             }
         }
@@ -1038,11 +1172,11 @@ impl Answerer for AcpAgent {
     }
 }
 
-struct ClearOnDrop<'a>(&'a AtomicBool);
+struct ReleaseOnDrop<'a>(&'a AtomicU8);
 
-impl Drop for ClearOnDrop<'_> {
+impl Drop for ReleaseOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.store(IDLE, Ordering::SeqCst);
     }
 }
 

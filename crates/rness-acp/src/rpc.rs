@@ -32,6 +32,9 @@ impl RpcError {
     pub fn invalid_params(message: impl std::fmt::Display) -> Self {
         Self::new(INVALID_PARAMS, format!("Invalid params: {message}"))
     }
+    pub fn invalid_request(message: impl std::fmt::Display) -> Self {
+        Self::new(INVALID_REQUEST, format!("Invalid request: {message}"))
+    }
     pub fn internal(message: impl std::fmt::Display) -> Self {
         Self::new(INTERNAL_ERROR, message.to_string())
     }
